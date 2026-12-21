@@ -1,0 +1,10 @@
+[package]
+name = "hbk-platform"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+thiserror = "2.0.21"
+zip = { version = "9", default-features = false, features = ["deflate"] }

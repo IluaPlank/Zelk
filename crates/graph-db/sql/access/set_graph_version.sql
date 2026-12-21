@@ -1,0 +1,1 @@
+SELECT set_config('app.graph_version_id', $1, false)

@@ -1,0 +1,12 @@
+[package]
+name = "local-search"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+description = "Буквальный поиск по рабочей копии: общий код сервера MCP и локального моста"
+
+[dependencies]
+ignore = "0.4"
+
+[dev-dependencies]

@@ -1,0 +1,1 @@
+UPDATE graph_versions SET is_pinned = $2 WHERE id = $1

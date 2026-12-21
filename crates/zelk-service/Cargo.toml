@@ -1,0 +1,15 @@
+[package]
+name = "zelk-service"
+version = "2.0.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "Zelk-service"
+path = "src/main.rs"
+
+[dependencies]
+i18n = { path = "../i18n" }
+setup = { path = "../setup" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

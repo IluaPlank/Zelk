@@ -1,0 +1,1 @@
+SELECT set_config('code_graph.deleting_workspace', $1, true)

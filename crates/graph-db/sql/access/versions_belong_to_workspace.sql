@@ -1,0 +1,1 @@
+SELECT count(DISTINCT id) FROM graph_versions WHERE workspace_uid = $1 AND id = ANY($2)

@@ -1,0 +1,1 @@
+SELECT zelk_pg_write($1, $2)

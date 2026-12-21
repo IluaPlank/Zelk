@@ -1,0 +1,1 @@
+SELECT {{columns}} FROM workspaces ORDER BY display_name

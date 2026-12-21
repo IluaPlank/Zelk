@@ -1,0 +1,1 @@
+UPDATE index_jobs SET status = $2, finished_at = now(), error_message = $3 WHERE id = $1

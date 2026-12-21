@@ -1,0 +1,31 @@
+[package]
+name = "graph-indexer"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "Zelk_mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+extractors = { path = "../extractors" }
+graph-config = { path = "../graph-config" }
+graph-db = { path = "../graph-db" }
+semantic-scip = { path = "../semantic-scip" }
+tool-manager = { path = "../tool-manager" }
+i18n = { path = "../i18n" }
+mcp-server = { path = "../mcp-server" }
+hbk-platform = { path = "../hbk-platform" }
+ignore = "0.4"
+rayon = "1.10"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread"] }
+tokio-postgres = { version = "0.7.18", features = ["with-serde_json-1", "with-uuid-1"] }
+uuid = { version = "1.29.0", features = ["v4"] }
+zelk-server = { path = "../zelk-server" }
+zstd = "0.13"

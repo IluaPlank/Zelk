@@ -1,0 +1,1 @@
+SELECT id FROM parse_artifacts WHERE id = ANY($1)

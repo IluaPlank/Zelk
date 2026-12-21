@@ -1,0 +1,1 @@
+SELECT release_previous_version($1, $2)

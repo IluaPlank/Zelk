@@ -1,0 +1,1 @@
+SELECT rollback_to_version($1, $2)

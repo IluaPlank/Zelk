@@ -1,0 +1,1 @@
+UPDATE parse_artifacts SET last_used_at = now() WHERE id = ANY($1)

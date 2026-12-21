@@ -1,0 +1,1 @@
+SELECT {{columns}} FROM workspaces WHERE host_id = 'local' AND root_path = $1

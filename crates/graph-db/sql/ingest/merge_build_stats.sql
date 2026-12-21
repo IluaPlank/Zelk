@@ -1,0 +1,1 @@
+UPDATE graph_versions SET build_stats = build_stats || $2 WHERE id = $1

@@ -1,0 +1,10 @@
+[package]
+name = "graph-bench"
+version = "0.7.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+description = "Метрики определений и вызовов на фикстурах"
+
+[dependencies]
+extractors = { path = "../extractors" }

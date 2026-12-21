@@ -1,0 +1,1 @@
+SELECT * FROM check_version_references($1)

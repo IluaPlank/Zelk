@@ -1,0 +1,29 @@
+[package]
+name = "zelk-panel"
+version = "2.0.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "Zelk_mcp-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["json", "query", "form"] }
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+graph-config = { path = "../graph-config" }
+graph-db = { path = "../graph-db" }
+graph-indexer = { path = "../graph-indexer" }
+hbk-platform = { path = "../hbk-platform" }
+i18n = { path = "../i18n" }
+local-search = { path = "../local-search" }
+tool-manager = { path = "../tool-manager" }
+mcp-server = { path = "../mcp-server" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+zelk-server = { path = "../zelk-server" }

@@ -1,0 +1,23 @@
+[package]
+name = "graph-db"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+bytes = "1.12.1"
+deadpool-postgres = "0.14.2"
+graph-config = { version = "0.1.0", path = "../graph-config" }
+native-tls = "0.2"
+postgres-native-tls = "0.5"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "time"] }
+tokio-postgres = { version = "0.7.18", features = ["with-serde_json-1", "with-uuid-1"] }
+uuid = { version = "1.29.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+bytes = "1.12.1"
+futures = "0.3.34"

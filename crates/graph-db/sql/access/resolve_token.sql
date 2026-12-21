@@ -1,0 +1,1 @@
+SELECT workspace_uid, principal, scopes FROM mcp_resolve_token($1)

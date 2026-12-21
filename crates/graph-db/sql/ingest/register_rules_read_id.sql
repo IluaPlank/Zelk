@@ -1,0 +1,1 @@
+SELECT id FROM resolution_rules WHERE adapter_name = $1 AND rule_code = $2 AND rule_version = $3

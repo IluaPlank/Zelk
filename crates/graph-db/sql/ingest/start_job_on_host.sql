@@ -1,0 +1,1 @@
+INSERT INTO index_jobs (workspace_uid, job_type, host_id) VALUES ($1, $2, $3) RETURNING id

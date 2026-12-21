@@ -1,0 +1,358 @@
+//! Вход по логину и паролю, сессии и админские операции над пользователями.
+//! Общий пароль панели больше не открывает API.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use graph_db::Database;
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+use uuid::Uuid;
+
+use crate::App;
+
+pub const SESSION_HOURS: i32 = 12;
+
+#[derive(Clone, Debug)]
+pub struct SessionUser {
+    pub login: String,
+    pub display_name: String,
+    pub is_admin: bool,
+}
+
+pub struct Attempts {
+    hits: HashMap<String, (u32, Instant)>,
+}
+
+impl Attempts {
+    pub fn new() -> Self {
+        Self { hits: HashMap::new() }
+    }
+
+    /// Пять неудач за пятнадцать минут блокируют следующую попытку.
+    pub fn blocked(&mut self, key: &str) -> bool {
+        self.sweep();
+        self.hits.get(key).is_some_and(|(count, _)| *count >= 5)
+    }
+
+    pub fn fail(&mut self, key: &str) {
+        let entry = self.hits.entry(key.to_string()).or_insert((0, Instant::now()));
+        entry.0 += 1;
+        entry.1 = Instant::now();
+    }
+
+    pub fn clear(&mut self, key: &str) {
+        self.hits.remove(key);
+    }
+
+    fn sweep(&mut self) {
+        let limit = Duration::from_secs(15 * 60);
+        self.hits.retain(|_, (_, at)| at.elapsed() < limit);
+    }
+}
+
+pub fn attempts() -> Mutex<Attempts> {
+    Mutex::new(Attempts::new())
+}
+
+pub fn bearer(headers: &axum::http::HeaderMap) -> Option<String> {
+    let raw = headers.get(axum::http::header::AUTHORIZATION)?.to_str().ok()?;
+    let token = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))?.trim();
+    if token.is_empty() { None } else { Some(token.to_string()) }
+}
+
+pub fn presented_token(headers: &axum::http::HeaderMap) -> Option<String> {
+    if let Some(token) = bearer(headers) {
+        return Some(token);
+    }
+    crate::cookie_value(headers, "zelk_session")
+}
+
+pub async fn resolve(db: &Database, headers: &axum::http::HeaderMap) -> Option<SessionUser> {
+    let token = presented_token(headers)?;
+    let hash = mcp_server::token_hash(&token);
+    let client = db.writer().await.ok()?;
+    let account = graph_db::users::session(&**client, &hash).await.ok()??;
+    Some(SessionUser { login: account.login, display_name: account.display_name, is_admin: account.is_admin })
+}
+
+fn denied(status: StatusCode, text: &str) -> Response {
+    (status, Json(json!({"error": text}))).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct LoginBody {
+    pub login: String,
+    pub password: String,
+}
+
+pub async fn login(State(app): State<Arc<App>>, headers: axum::http::HeaderMap, Json(body): Json<LoginBody>) -> Response {
+    let Some(db) = app.db.clone() else {
+        return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error);
+    };
+    let login = body.login.trim().to_string();
+    let address = headers.get("x-forwarded-for").and_then(|value| value.to_str().ok()).unwrap_or("local");
+    let key = format!("{login}|{address}");
+    if app.attempts.lock().unwrap().blocked(&key) {
+        return denied(StatusCode::TOO_MANY_REQUESTS, "слишком много попыток, подождите");
+    }
+    let Ok(client) = db.writer().await else {
+        return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой");
+    };
+    let stored = graph_db::users::password_hash(&**client, &login).await.ok().flatten();
+    let dummy = app.dummy_hash.clone();
+    let hash = stored.clone().unwrap_or(dummy);
+    let password = body.password.clone();
+    let accepted = tokio::task::spawn_blocking(move || graph_config::verify_secret(&password, &hash)).await.unwrap_or(false);
+    let Some(stored_hash) = stored else {
+        app.attempts.lock().unwrap().fail(&key);
+        let _ = accepted;
+        return denied(StatusCode::UNAUTHORIZED, "неверный логин или пароль");
+    };
+    if !accepted || stored_hash.is_empty() {
+        app.attempts.lock().unwrap().fail(&key);
+        return denied(StatusCode::UNAUTHORIZED, "неверный логин или пароль");
+    }
+    let Some(account) = graph_db::users::by_login(&**client, &login).await.ok().flatten() else {
+        return denied(StatusCode::UNAUTHORIZED, "неверный логин или пароль");
+    };
+    if !account.is_active {
+        return denied(StatusCode::FORBIDDEN, "учётная запись выключена");
+    }
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token_hash = mcp_server::token_hash(&token);
+    if graph_db::users::open_session(&**client, &token_hash, &login, SESSION_HOURS).await.is_err() {
+        return denied(StatusCode::SERVICE_UNAVAILABLE, "сессия не создана");
+    }
+    let _ = graph_db::users::touch_login(&**client, &login).await;
+    app.attempts.lock().unwrap().clear(&key);
+    let mut response = Json(json!({
+        "token": token,
+        "login": account.login,
+        "display_name": account.display_name,
+        "is_admin": account.is_admin,
+    })).into_response();
+    if let Ok(cookie) = format!("zelk_session={token}; HttpOnly; Path=/; Max-Age={}", SESSION_HOURS * 3600).parse() {
+        response.headers_mut().insert(axum::http::header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+pub async fn logout(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> Response {
+    if let (Some(db), Some(token)) = (app.db.clone(), presented_token(&headers)) {
+        if let Ok(client) = db.writer().await {
+            let _ = graph_db::users::close_session(&**client, &mcp_server::token_hash(&token)).await;
+        }
+    }
+    let mut response = Json(json!({"ok": true})).into_response();
+    if let Ok(cookie) = "zelk_session=; HttpOnly; Path=/; Max-Age=0".parse() {
+        response.headers_mut().insert(axum::http::header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+pub async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap) -> Response {
+    let Some(db) = app.db.clone() else {
+        return Json(json!({"needs_admin": true, "database_error": app.db_error})).into_response();
+    };
+    let Ok(client) = db.writer().await else {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "нет соединения с базой"}))).into_response();
+    };
+    let needs_admin = graph_db::users::admin_count(&**client).await.unwrap_or(0) == 0;
+    let user = resolve(&db, &headers).await;
+    Json(json!({
+        "needs_admin": needs_admin,
+        "login": user.as_ref().map(|user| user.login.clone()),
+        "display_name": user.as_ref().map(|user| user.display_name.clone()),
+        "is_admin": user.as_ref().map(|user| user.is_admin).unwrap_or(false),
+    })).into_response()
+}
+
+pub fn route_needs_admin(method: &axum::http::Method, path: &str) -> bool {
+    path.starts_with("/api/admin/")
+        || (method == axum::http::Method::POST && (path == "/api/projects" || path == "/api/gitlab/projects"))
+        || (method == axum::http::Method::DELETE && path.starts_with("/api/projects/") && path.matches('/').count() == 3)
+}
+
+/// `None` — маршрут не про проект. `Some(write)` — нужно право чтения или записи.
+pub fn project_access(method: &axum::http::Method, path: &str) -> Option<bool> {
+    let rest = path.strip_prefix("/api/projects/")?;
+    let id = rest.split('/').next()?;
+    if Uuid::parse_str(id).is_err() {
+        return None;
+    }
+    let tail = rest.split_once('/').map(|(_, tail)| tail).unwrap_or("");
+    let write = matches!(
+        (method.as_str(), tail),
+        ("POST", "apply" | "rollback" | "tools" | "tools/fetch") | ("DELETE", _) | ("POST", _)
+    ) && tail != "token";
+    Some(write)
+}
+
+#[derive(Deserialize)]
+pub struct UserBody {
+    login: String,
+    display_name: String,
+    password: String,
+    #[serde(default)]
+    is_admin: bool,
+}
+
+pub async fn users_list(State(app): State<Arc<App>>) -> Response {
+    let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
+    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::list_users(&**client).await {
+        Ok(users) => Json(json!({"users": users})).into_response(),
+        Err(err) => admin_fail(err),
+    }
+}
+
+pub async fn user_create(State(app): State<Arc<App>>, Json(body): Json<UserBody>) -> Response {
+    let Ok(hash) = graph_config::hash_secret(body.password.trim()) else {
+        return denied(StatusCode::BAD_REQUEST, "пароль короче 8 символов");
+    };
+    let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
+    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::create_user(&**client, body.login.trim(), &body.display_name, &hash, body.is_admin).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(err) => admin_fail(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasswordBody {
+    password: String,
+}
+
+pub async fn user_password(State(app): State<Arc<App>>, Path(login): Path<String>, Json(body): Json<PasswordBody>) -> Response {
+    let Ok(hash) = graph_config::hash_secret(body.password.trim()) else {
+        return denied(StatusCode::BAD_REQUEST, "пароль короче 8 символов");
+    };
+    let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
+    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::set_password(&**client, &login, &hash).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(err) => admin_fail(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ActiveBody {
+    active: bool,
+}
+
+pub async fn user_active(State(app): State<Arc<App>>, Path(login): Path<String>, Json(body): Json<ActiveBody>) -> Response {
+    let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
+    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::set_active(&**client, &login, body.active).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(err) => admin_fail(err),
+    }
+}
+
+pub async fn user_delete(State(app): State<Arc<App>>, Path(login): Path<String>) -> Response {
+    let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
+    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::delete_user(&**client, &login).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(err) => admin_fail(err),
+    }
+}
+
+pub async fn grants_list(State(app): State<Arc<App>>) -> Response {
+    let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
+    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::list_grants(&**client).await {
+        Ok(grants) => Json(json!({"grants": grants})).into_response(),
+        Err(err) => admin_fail(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GrantBody {
+    workspace: Uuid,
+    login: String,
+    role: String,
+}
+
+pub async fn grant_put(State(app): State<Arc<App>>, Json(body): Json<GrantBody>) -> Response {
+    let role = match body.role.as_str() {
+        "admin" => graph_db::admin::GrantRole::Admin,
+        "developer" => graph_db::admin::GrantRole::Developer,
+        "read_only" => graph_db::admin::GrantRole::ReadOnly,
+        _ => return denied(StatusCode::BAD_REQUEST, "роль: admin, developer или read_only"),
+    };
+    let op = graph_db::admin::Operation::GrantSet { workspace: body.workspace, login: body.login, role };
+    apply_op(&app, &op).await
+}
+
+#[derive(Deserialize)]
+pub struct GrantRemove {
+    workspace: Uuid,
+    login: String,
+}
+
+pub async fn grant_delete(State(app): State<Arc<App>>, Json(body): Json<GrantRemove>) -> Response {
+    apply_op(&app, &graph_db::admin::Operation::GrantRemove { workspace: body.workspace, login: body.login }).await
+}
+
+#[derive(Deserialize)]
+pub struct TokenQuery {
+    login: Option<String>,
+}
+
+pub async fn tokens_list(State(app): State<Arc<App>>, Query(query): Query<TokenQuery>) -> Response {
+    let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
+    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::list_tokens(&**client, query.login.as_deref()).await {
+        Ok(tokens) => Json(json!({"tokens": tokens})).into_response(),
+        Err(err) => admin_fail(err),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct IssueBody {
+    workspace: Uuid,
+    login: String,
+    #[serde(default)]
+    label: String,
+}
+
+pub async fn token_issue(State(app): State<Arc<App>>, Json(body): Json<IssueBody>) -> Response {
+    let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
+    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    let secret = mcp_server::new_token();
+    match graph_db::users::insert_token(&**client, body.workspace, &mcp_server::token_hash(&secret), body.login.trim(), body.label.trim(), None).await {
+        Ok(()) => Json(json!({"token": secret})).into_response(),
+        Err(err) => admin_fail(err),
+    }
+}
+
+pub async fn token_revoke(State(app): State<Arc<App>>, Path(id): Path<i64>) -> Response {
+    let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
+    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::revoke_token(&**client, id, None).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(err) => admin_fail(err),
+    }
+}
+
+fn admin_fail(err: graph_db::Error) -> Response {
+    let text = err.public_text().unwrap_or("операция не выполнена").to_string();
+    denied(StatusCode::BAD_REQUEST, &text)
+}
+
+async fn apply_op(app: &App, operation: &graph_db::admin::Operation) -> Response {
+    let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
+    let Ok(mut client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::admin::apply(&mut client, operation, true).await {
+        Ok(result) => Json(json!({"result": result})).into_response(),
+        Err(err) => admin_fail(err),
+    }
+}

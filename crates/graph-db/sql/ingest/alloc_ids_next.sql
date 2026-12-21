@@ -1,0 +1,1 @@
+SELECT nextval('{{sequence}}'::regclass) FROM generate_series(1, $1::int)

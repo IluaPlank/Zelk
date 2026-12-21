@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Catalog xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000020">
+	<name>Номенклатура</name>
+	<predefined>
+		<items id="00000000-0000-0000-0000-000000000021">
+			<name>Основной</name>
+			<description>Основной элемент</description>
+			<code>1</code>
+		</items>
+	</predefined>
+</mdclass:Catalog>

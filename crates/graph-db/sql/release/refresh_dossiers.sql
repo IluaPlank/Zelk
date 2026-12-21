@@ -1,0 +1,1 @@
+SELECT zelk_refresh_dossiers($1)

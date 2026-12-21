@@ -1,0 +1,24 @@
+[[permission]]
+identifier = "allow-ide-status"
+description = "Прочитать, включён ли Zelk в Cursor, Codex и Claude Desktop"
+commands.allow = ["ide_status"]
+
+[[permission]]
+identifier = "allow-ide-set"
+description = "Добавить или убрать Zelk в выбранной программе"
+commands.allow = ["ide_set"]
+
+[[permission]]
+identifier = "allow-write-project-token"
+description = "Записать токен проекта в его папку"
+commands.allow = ["write_project_token"]
+
+[[permission]]
+identifier = "allow-installed-server"
+description = "Прочитать адрес панели из установки клиента"
+commands.allow = ["installed_server"]
+
+[[permission]]
+identifier = "allow-panel-token"
+description = "Прочитать и сохранить сессию входа в хранилище учётных данных системы"
+commands.allow = ["panel_token_get", "panel_token_set"]

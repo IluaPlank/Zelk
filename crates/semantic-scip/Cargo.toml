@@ -1,0 +1,9 @@
+[package]
+name = "semantic-scip"
+version = "0.7.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+description = "Чтение index.scip (protobuf SCIP) и перевод координат в байты UTF-8"
+
+[dependencies]

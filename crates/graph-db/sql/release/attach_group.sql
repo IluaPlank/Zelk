@@ -1,0 +1,1 @@
+SELECT zelk_attach_group($1, $2, $3)

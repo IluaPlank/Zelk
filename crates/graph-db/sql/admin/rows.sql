@@ -1,0 +1,1 @@
+SELECT to_jsonb(t) - $1::text[] FROM public.{{table}} t ORDER BY t.ctid LIMIT $2 OFFSET $3

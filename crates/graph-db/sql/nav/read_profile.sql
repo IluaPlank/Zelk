@@ -1,0 +1,1 @@
+SELECT semantic_status, capabilities FROM v_current_compilation_units WHERE cu_key = $1 LIMIT 1

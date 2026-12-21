@@ -1,0 +1,1 @@
+DELETE FROM content_blobs WHERE content_hash = ANY($1)

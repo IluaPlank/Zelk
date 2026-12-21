@@ -1,0 +1,1 @@
+SELECT 1 FROM workspaces WHERE workspace_uid = $1 FOR UPDATE

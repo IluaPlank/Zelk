@@ -1,0 +1,1 @@
+INSERT INTO gitlab_secrets (id, workspace_uid) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING

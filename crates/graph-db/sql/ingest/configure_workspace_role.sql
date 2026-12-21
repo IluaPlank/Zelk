@@ -1,0 +1,1 @@
+SELECT configure_workspace_role($1, $2, $3, $4)

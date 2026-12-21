@@ -1,0 +1,1 @@
+SELECT publish_version($1, $2)

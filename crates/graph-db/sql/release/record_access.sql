@@ -1,0 +1,1 @@
+SELECT zelk_record_access($1, $2, $3)

@@ -1,0 +1,1 @@
+UPDATE index_jobs SET stats_json = stats_json || $3, target_version_id = coalesce($2, target_version_id) WHERE id = $1

@@ -1,0 +1,1 @@
+SELECT id FROM graph_versions WHERE workspace_uid = $1 AND version_number = $2 AND status IN ('ready', 'archived')

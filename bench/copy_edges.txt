@@ -1,0 +1,14 @@
+rows=10000
+rounds=3
+with_fk_constraints=7
+without_fk_constraints=0
+indexes_each=6
+with_foreign_keys_ms=[1600, 1579, 1543]
+without_foreign_keys_ms=[721, 782, 765]
+with_foreign_keys_median_ms=1579
+without_foreign_keys_median_ms=765
+slowdown_median=2.06
+with_foreign_keys_rows_per_sec=6333
+without_foreign_keys_rows_per_sec=13072
+decision=keep_foreign_keys
+note=Обе таблицы созданы пустыми в этом прогоне: те же индексы, CHECK, первичный ключ, триггер запрета записи вне staging и запись в WAL. Отличаются только внешние ключи. Три прогона, порядок таблиц чередуется. Ключи сохранены: проверка при вставке не даёт ребру сослаться на чужую версию.

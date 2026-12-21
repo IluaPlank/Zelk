@@ -1,0 +1,1 @@
+SET LOCAL gin_pending_list_limit = '1024MB'

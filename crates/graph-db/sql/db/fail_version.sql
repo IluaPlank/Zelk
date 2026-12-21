@@ -1,0 +1,1 @@
+SELECT fail_version($1, $2)

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/graph-config",
+    "crates/graph-db",
+    "crates/hbk-platform", "crates/extractors", "crates/semantic-scip", "crates/tool-manager",
+    "crates/graph-indexer", "crates/i18n", "crates/mcp-server", "crates/zelk-panel", "crates/graph-bench", "crates/task-bench",
+    "crates/setup",
+    "crates/zelk-settings",
+    "crates/zelk-service",
+    "crates/zelk-server",
+    "crates/local-search",
+]
+
+[workspace.package]
+license = "AGPL-3.0-only"
+authors = ["Ilya Plank <hubzelk@gmail.com>"]

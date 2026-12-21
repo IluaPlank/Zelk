@@ -1,0 +1,10 @@
+[package]
+name = "tool-manager"
+version = "0.7.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+description = "Поиск, проверка и запуск закреплённых SCIP-индексаторов"
+
+[dependencies]
+sha2 = "0.10"

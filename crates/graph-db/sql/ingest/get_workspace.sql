@@ -1,0 +1,1 @@
+SELECT {{columns}} FROM workspaces WHERE workspace_uid = $1

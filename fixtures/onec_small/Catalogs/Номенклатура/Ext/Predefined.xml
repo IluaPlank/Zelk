@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PredefinedData xmlns="http://v8.1c.ru/8.3/MDClasses">
+	<Item id="00000000-0000-0000-0000-000000000030">
+		<Name>Основной</Name>
+		<Code>000000001</Code>
+		<Description>Основной</Description>
+		<IsFolder>false</IsFolder>
+	</Item>
+</PredefinedData>

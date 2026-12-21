@@ -1,0 +1,1 @@
+SELECT commit_sha FROM gitlab_branch_tips WHERE workspace_uid = $1 AND branch = $2

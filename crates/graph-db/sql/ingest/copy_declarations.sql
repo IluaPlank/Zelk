@@ -1,0 +1,2 @@
+COPY symbol_declarations (workspace_uid, graph_version_id, symbol_id, file_id, declaration_role,
+                                   start_line, end_line, start_col, end_col, body_hash) FROM STDIN BINARY

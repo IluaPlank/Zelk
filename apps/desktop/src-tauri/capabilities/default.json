@@ -1,0 +1,14 @@
+{
+  "identifier": "default",
+  "description": "Окно Zelk ходит на сервер по HTTP и не открывает PostgreSQL.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "dialog:allow-open",
+    "allow-ide-status",
+    "allow-ide-set",
+    "allow-write-project-token",
+    "allow-installed-server",
+    "allow-panel-token"
+  ]
+}

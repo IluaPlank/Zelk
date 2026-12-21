@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001">
+	<name>ТорговляEDT</name>
+	<synonym><key>ru</key><value>Торговля EDT</value></synonym>
+	<compatibilityMode>Version8_3_24</compatibilityMode>
+	<childObjects>
+		<document>Заказ</document>
+		<catalog>Номенклатура</catalog>
+		<role>Менеджер</role>
+	</childObjects>
+</mdclass:Configuration>

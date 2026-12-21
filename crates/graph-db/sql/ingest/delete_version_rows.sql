@@ -1,0 +1,1 @@
+DELETE FROM {{table}} WHERE graph_version_id = $1

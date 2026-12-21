@@ -1,0 +1,1 @@
+SELECT DISTINCT language FROM compilation_units WHERE graph_version_id = $1 ORDER BY 1

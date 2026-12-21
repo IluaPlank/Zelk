@@ -1,0 +1,25 @@
+# Rust
+/target
+apps/desktop/src-tauri/target
+*.pdb
+
+# Frontend
+apps/desktop/node_modules
+apps/desktop/dist
+
+# Local settings and secrets
+/config.toml
+.env
+*.pem
+*.key
+.mcpgraph/
+
+# Release output
+/Сборка
+*.exe
+*.bak
+
+# Editors
+.cursor/
+.vscode/
+.idea/

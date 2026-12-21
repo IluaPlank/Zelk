@@ -1,0 +1,10 @@
+[package]
+name = "task-bench"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+authors.workspace = true
+description = "Разбор журнала стоимости задачи без вызова модели"
+
+[dependencies]
+serde_json = "1"

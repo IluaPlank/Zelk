@@ -1,0 +1,1369 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zelk 2.0 — архитектура в нотации C4</title>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #161d26; --panel2: #1c2531; --text: #dbe3ec; --muted: #8b98a8;
+    --accent: #4fa3ff; --person: #08427b; --agent: #6b2fa3; --system: #1168bd; --container: #438dd5;
+    --component: #85bbf0; --external: #6b6b6b; --db: #2f7d4f; --warn: #d9a23a; --bad: #e0605a; --ok: #4caf7a;
+    --border: #2a3441;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: "Segoe UI", Roboto, Arial, sans-serif; background: var(--bg); color: var(--text); line-height: 1.55; }
+  header { padding: 28px 40px 18px; border-bottom: 1px solid var(--border); background: linear-gradient(180deg, #17202b, var(--bg)); }
+  header h1 { margin: 0 0 6px; font-size: 28px; }
+  header p { margin: 0; color: var(--muted); }
+  nav { position: sticky; top: 0; z-index: 10; background: rgba(15,20,25,.96); border-bottom: 1px solid var(--border); padding: 10px 40px; display: flex; flex-wrap: wrap; gap: 6px; }
+  nav a { color: var(--text); text-decoration: none; padding: 5px 11px; border-radius: 6px; background: var(--panel2); font-size: 13px; }
+  nav a:hover { background: var(--accent); color: #fff; }
+  main { padding: 10px 40px 60px; max-width: 1500px; margin: 0 auto; }
+  section { margin-top: 34px; }
+  h2 { font-size: 22px; border-left: 4px solid var(--accent); padding-left: 12px; margin-bottom: 8px; }
+  h3 { font-size: 17px; margin: 22px 0 8px; color: #fff; }
+  p, li { color: var(--text); }
+  .muted { color: var(--muted); }
+  code { background: var(--panel2); padding: 1px 6px; border-radius: 4px; font-size: 12.5px; color: #ffd78a; font-family: Consolas, monospace; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 18px 22px; margin: 14px 0; }
+  .diagram { position: relative; background: #fff; color: #1b2430; border-radius: 10px; margin: 14px 0; height: min(72vh, 720px); overflow: hidden; cursor: grab; user-select: none; }
+  .diagram.dragging { cursor: grabbing; }
+  .diagram.is-full { position: fixed; inset: 12px; z-index: 40; height: auto; margin: 0; box-shadow: 0 0 0 100vmax rgba(8,12,16,.72); }
+  .diagram .mermaid { color: #1b2430; }
+  .diagram-tools { position: absolute; top: 8px; right: 8px; z-index: 2; display: flex; gap: 4px; }
+  .diagram-tools button { border: 1px solid #c5d0dc; background: #f4f7fb; color: #1b2430; border-radius: 6px; min-width: 32px; height: 28px; padding: 0 8px; cursor: pointer; font: 13px "Segoe UI", sans-serif; }
+  .diagram-tools button:hover { background: #e4eef8; }
+  .diagram-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+  .diagram-stage svg { display: block; max-width: none !important; }
+  .diagram-hint { position: absolute; left: 10px; bottom: 8px; z-index: 2; color: #5b6b7c; font-size: 12px; pointer-events: none; }
+  .diagram .edgeLabel, .diagram .edgeLabel p, .diagram .edgeLabel span, .diagram .edgeLabel div,
+  .diagram .messageText, .diagram .loopText, .diagram .noteText, .diagram text.actor {
+    color: #1b2430 !important;
+    fill: #1b2430 !important;
+  }
+  .diagram .edgeLabel, .diagram .edgeLabel p, .diagram .labelBkg, .diagram .edgeLabel rect {
+    background-color: #fff !important;
+  }
+  .diagram .edgeLabel rect, .diagram .labelBkg { fill: #fff !important; opacity: 1 !important; }
+  .diagram rect.actor { fill: #eef2f7 !important; }
+  .diagram .sequenceNumber { fill: #fff !important; }
+  .diagram p, .diagram li, .diagram .nodeLabel, .diagram .nodeLabel p,
+  .diagram .cluster-label, .diagram .cluster-label span, .diagram .cluster-label p {
+    color: inherit !important;
+  }
+  .diagram .cluster-label, .diagram .cluster-label span, .diagram .cluster-label p {
+    color: #1b2430 !important;
+    fill: #1b2430 !important;
+  }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 13.5px; }
+  th, td { border: 1px solid var(--border); padding: 7px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--panel2); color: #fff; }
+  tr:nth-child(even) td { background: #131a22; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; margin: 10px 0; font-size: 13px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .sw { width: 16px; height: 16px; border-radius: 3px; display: inline-block; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+  .diagram.compact { height: 420px; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11.5px; margin-right: 4px; }
+  .t-ok { background: #1f4a33; color: #9fe0bb; }
+  .t-warn { background: #4d3b14; color: #ffd78a; }
+  .t-bad { background: #4d1f1d; color: #ffb3ae; }
+  .t-heavy { background: #3a2a55; color: #d6c2ff; }
+  .note { border-left: 4px solid var(--warn); background: #221d12; padding: 10px 14px; border-radius: 6px; margin: 12px 0; }
+  .step { counter-increment: st; }
+  ol.flow li { margin-bottom: 6px; }
+  footer { color: var(--muted); font-size: 12px; padding: 20px 40px; border-top: 1px solid var(--border); }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Zelk 2.0 — архитектура в нотации C4</h1>
+  <p>Карта проекта и MCP-сервер для AI-агентов. Схема сверена с исходниками 21 декабря 2026: отражено <b>фактическое</b> устройство кода, включая личные входы и роли, <code>Zelk-service</code>, переустановку поверх существующего тома, выбор версии PostgreSQL, крейт <code>local-search</code>, локальное чтение моста, GitLab и интерфейс PostgreSQL.</p>
+</header>
+
+<nav>
+  <a href="#overview">Обзор</a>
+  <a href="#actors">Пользователи</a>
+  <a href="#c1">C1 · Контекст</a>
+  <a href="#c2">C2 · Контейнеры</a>
+  <a href="#c3-server">C3 · Сервер</a>
+  <a href="#c3-indexer">C3 · Индексатор</a>
+  <a href="#c3-client">C3 · Клиент</a>
+  <a href="#c3-db">C3 · База данных</a>
+  <a href="#flows">Сценарии</a>
+  <a href="#tools">MCP-инструменты</a>
+  <a href="#api">HTTP API</a>
+  <a href="#security">Безопасность</a>
+  <a href="#deploy">Развёртывание</a>
+  <a href="#crates">Крейты</a>
+  <a href="#gaps">Факт vs цель</a>
+</nav>
+
+<main>
+
+<!-- ============================================================ -->
+<section id="overview">
+  <h2>Что такое Zelk</h2>
+  <div class="card">
+    <p><b>Zelk</b> строит граф кода проекта (символы, объявления, вызовы, ссылки, связи метаданных 1С) и отдаёт его AI-агентам через протокол <b>MCP</b> (Model Context Protocol, JSON-RPC поверх HTTP). Агент в IDE вместо <code>grep</code> и чтения файлов спрашивает Zelk: «где объявлено», «кто вызывает», «что затронет изменение», «покажи текст символа».</p>
+    <p>Zelk не запускает агентов, не пишет код и не откатывает файлы — он только строит и публикует <b>версии графа</b> в PostgreSQL.</p>
+    <p>Поддерживаемые языки: <b>1С/BSL</b> (XML-выгрузка и EDT), <b>Python</b>, <b>Go</b>, <b>Rust</b>, <b>C#</b>, <b>Java</b>, <b>Gherkin .feature</b> (Vanessa). Точная семантика берётся из внешних SCIP-индексаторов, если они установлены; иначе используется синтаксический уровень.</p>
+  </div>
+  <div class="legend">
+    <span><i class="sw" style="background:var(--person)"></i>Человек</span>
+    <span><i class="sw" style="background:var(--agent)"></i>AI-агент (внешний пользователь)</span>
+    <span><i class="sw" style="background:var(--system)"></i>Система Zelk</span>
+    <span><i class="sw" style="background:var(--container)"></i>Контейнер (процесс / exe)</span>
+    <span><i class="sw" style="background:var(--component)"></i>Компонент (модуль / крейт)</span>
+    <span><i class="sw" style="background:var(--db)"></i>Хранилище</span>
+    <span><i class="sw" style="background:var(--external)"></i>Внешняя система</span>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="actors">
+  <h2>Внешние пользователи</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>👤 Разработчик</h3>
+      <p>Входит в окно Desktop под своим логином и паролем, видит только проекты, на которые администратор выдал право (чтение, разработчик или администратор проекта). Ищет символы, сравнивает версии графа, при праве разработчика запускает индексацию и откат, выпускает личный MCP-токен и подключает Zelk к своей IDE.</p>
+      <p class="muted">Каналы: окно Tauri/React → HTTP API панели (<code>:8765</code>, сессия <code>Bearer</code> на 12 часов); страница проверки сервера в браузере (без проектов и форм); CLI <code>Zelk_mcp</code>.</p>
+    </div>
+    <div class="card" style="border-color:#6b2fa3">
+      <h3>🤖 AI-агент</h3>
+      <p>Самостоятельный внешний пользователь системы. Работает внутри IDE (Cursor, Codex, Claude Desktop) и вызывает MCP-инструменты: поиск символов, досье <code>brief</code>, вызовы, влияние изменений, текст символа, полнотекстовый поиск, диагностику BSL, «захват» файлов (<code>claims</code>), выполнение JS-программы над графом (<code>code</code>).</p>
+      <p class="muted">Каналы: stdio → MCP-мост (<code>zelk-desktop --bridge</code>) → HTTP или HTTPS MCP (<code>:9020/mcp</code>); напрямую HTTP MCP с Bearer-токеном. Если каталога проекта нет на сервере, мост сам дочитывает <code>source</code> и выполняет <code>search_text</code> по рабочей копии. Права агента — scope <code>graph:read</code> личного токена одного проекта; токен действует, пока владелец активен и у него есть право на проект.</p>
+    </div>
+    <div class="card">
+      <h3>🛠 Администратор</h3>
+      <p>Устанавливает сервер мастером Inno Setup, выбирает Docker или «родной» PostgreSQL, версию образа (16–19), пароль администратора базы и первого администратора Zelk. Запуск, остановка, база и сброс паролей — консольная утилита <code>Zelk-service</code> на машине сервера. Пользователей, права на проекты, MCP-токены и настройки ведёт в <code>Zelk-settings</code> — HTTP-клиенте панели без доступа к файлам и Docker. Подключает папки и репозитории GitLab в Desktop.</p>
+      <p class="muted">Каналы: <code>Zelk_mcp-setup.exe</code>, <code>Zelk-service.exe</code>, окно <code>Zelk-settings.exe</code> (egui), панель <code>/api/admin/settings</code>.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="c1">
+  <h2>Уровень 1 — Контекст системы</h2>
+  <p class="muted">Кто пользуется Zelk и с какими внешними системами он взаимодействует.</p>
+  <div class="diagram"><pre class="mermaid">
+flowchart TB
+  dev(["👤 Разработчик<br/><small>входит по логину, видит свои проекты,<br/>выпускает личный MCP-токен</small>"])
+  agent(["🤖 AI-агент<br/><small>внешний пользователь MCP:<br/>читает граф, текст, влияние</small>"])
+  admin(["🛠 Администратор<br/><small>установка и настройка сервера</small>"])
+
+  zelk["<b>Zelk 2.0</b><br/><small>Граф кода смешанного проекта<br/>+ MCP-сервер для агентов<br/>Rust, Axum, Tauri, React</small>"]
+
+  ide["IDE: Cursor / Codex / Claude Desktop<br/><small>хост агента, запускает MCP-мост</small>"]
+  src[("Исходники проекта<br/><small>каталог на диске, Git-репозиторий</small>")]
+  pg[("PostgreSQL 15+<br/><small>версии графа, пользователи, сессии,<br/>права, токены, задания</small>")]
+  scip["SCIP-индексаторы<br/><small>scip-python, scip-go, rust-analyzer,<br/>scip-dotnet, scip-java</small>"]
+  onec["Платформа 1С<br/><small>справка .hbk: shcntx_ru, shlang_ru</small>"]
+  bsl["bsl-language-server<br/><small>Java, LSP</small>"]
+  gitlab["GitLab<br/><small>webhook push, зеркало,<br/>чтение коммит:путь</small>"]
+  docker["Docker<br/><small>контейнер code-graph-postgres,<br/>postgres 16–19 alpine</small>"]
+
+  agent -- "MCP tools/call<br/>JSON-RPC" --> ide
+  ide -- "stdio MCP" --> zelk
+  dev -- "окно Desktop, браузер, CLI" --> zelk
+  dev -- "работает в" --> ide
+  admin -- "мастер установки, окно настроек" --> zelk
+  zelk -- "читает файлы, хеши, Git-ревизию" --> src
+  zelk -- "SQL: writer и reader роли" --> pg
+  zelk -- "запускает, читает index.scip" --> scip
+  zelk -- "читает словари платформы" --> onec
+  zelk -- "LSP по stdio" --> bsl
+  gitlab -- "POST webhook, секрет X-Gitlab-Token" --> zelk
+  zelk -- "зеркало, рабочий каталог ветки,<br/>git cat-file по коммиту" --> gitlab
+  zelk -- "Zelk-service: docker compose,<br/>docker exec для сброса пароля" --> docker
+  docker -- "хостит" --> pg
+  zelk -- "пишет mcp.json / config.toml /<br/>claude_desktop_config.json,<br/>правила агента, .mcpgraph/token" --> ide
+
+  classDef person fill:#08427b,stroke:#052e56,color:#fff
+  classDef agent fill:#6b2fa3,stroke:#45196e,color:#fff
+  classDef system fill:#1168bd,stroke:#0b4884,color:#fff
+  classDef ext fill:#6b6b6b,stroke:#444,color:#fff
+  classDef db fill:#2f7d4f,stroke:#1d5233,color:#fff
+  class dev,admin person
+  class agent agent
+  class zelk system
+  class ide,scip,onec,bsl,gitlab,docker ext
+  class src,pg db
+  </pre></div>
+</section>
+
+<!-- ============================================================ -->
+<section id="c2">
+  <h2>Уровень 2 — Контейнеры</h2>
+  <p class="muted">Отдельно запускаемые программы и хранилища. Несколько контейнеров — это один и тот же exe в разных режимах (флаги <code>--bridge</code>, <code>--code-worker</code>).</p>
+  <div class="diagram"><pre class="mermaid">
+flowchart LR
+  dev(["👤 Разработчик"])
+  agent(["🤖 AI-агент"])
+  admin(["🛠 Администратор"])
+
+  subgraph client["Машина разработчика — клиент"]
+    direction TB
+    ide["IDE Cursor / Codex / Claude"]
+    ui["<b>Desktop UI</b><br/><small>React 19 + Vite, App.tsx,<br/>DatabasePanel.tsx<br/>экраны: проекты, поиск, версии,<br/>качество, настройки, база</small>"]
+    tauri["<b>Desktop host</b><br/><small>Tauri 2, zelk-desktop.exe<br/>6 команд: ide_status, ide_set,<br/>write_project_token, installed_server,<br/>panel_token_get, panel_token_set<br/>(сессия входа в keyring)</small>"]
+    bridge["<b>MCP-мост</b><br/><small>zelk-desktop.exe --bridge<br/>stdio ↔ HTTP/HTTPS, .mcpgraph/token,<br/>local_read / local_find</small>"]
+    tokenf[("Файлы проекта<br/><small>.mcpgraph/token<br/>.cursor/rules/Zelk_mcp.mdc</small>")]
+    workcopy[("Рабочая копия<br/><small>мост читает source и search_text,<br/>если у сервера нет каталога</small>")]
+  end
+
+  subgraph server["Сервер Zelk"]
+    direction TB
+    panel["<b>Панель + HTTP API</b><br/><small>Zelk_mcp-server.exe, Axum<br/>:8765 /api/auth/*, /api/projects/*,<br/>/api/admin/* (пользователи, права,<br/>токены, настройки, журнал, pg), GitLab</small>"]
+    mcp["<b>MCP HTTP-сервер</b><br/><small>тот же exe, :9020 /mcp<br/>JSON-RPC, SSE, сессии</small>"]
+    worker["<b>Песочница code</b><br/><small>тот же exe --code-worker<br/>Boa JS, 15 с, 256 МиБ</small>"]
+    jobs["<b>Индексация</b><br/><small>pipeline::ingest в фоне панели;<br/>gitlab_build по webhook</small>"]
+    cli["<b>CLI Zelk_mcp.exe</b><br/><small>init-db, scan, ingest, connect,<br/>hbk, baseline, developer</small>"]
+    blobs[("blobs/<br/><small>тексты файлов до 5 МБ по хешу</small>")]
+    gldata[("data/gitlab, data/secrets<br/><small>зеркало, tree ветки,<br/>токен GitLab только на диске</small>")]
+  end
+
+  subgraph ops["Установка и обслуживание"]
+    direction TB
+    inno["<b>Мастер Inno Setup</b><br/><small>zelk.iss</small>"]
+    setup["<b>Zelk_mcp-setup.exe</b><br/><small>--apply: config.toml, .env,<br/>docker-compose.yml, client.json</small>"]
+    settings["<b>Zelk-settings.exe</b><br/><small>egui: вход администратора,<br/>HTTP-клиент панели</small>"]
+    service["<b>Zelk-service.exe</b><br/><small>консоль на машине сервера:<br/>start, stop, db-start, db-stop, status,<br/>create-admin, reset-*-password,<br/>recreate-db, upgrade-db</small>"]
+  end
+
+  pg[("<b>PostgreSQL</b><br/><small>code_graph<br/>graph_writer / graph_reader</small>")]
+  srcdir[("Каталог исходников")]
+  ext["SCIP, словари 1С,<br/>bsl-language-server"]
+  gl["GitLab"]
+
+  dev --> ui
+  ui -- "fetch JSON :8765" --> panel
+  ui -- "Tauri invoke" --> tauri
+  tauri -- "пишет токен, правила" --> tokenf
+  tauri -- "регистрирует мост в Cursor,<br/>Codex и Claude Desktop" --> ide
+  agent --> ide
+  ide -- "stdio JSON-RPC" --> bridge
+  bridge -- "читает" --> tokenf
+  bridge -- "HTTP/HTTPS POST /mcp<br/>Bearer + x-project-id" --> mcp
+  bridge -- "source / search_text,<br/>если freshness=local" --> workcopy
+  panel -- "запускает" --> jobs
+  mcp -- "spawn, кадры JSON" --> worker
+  jobs -- "writer: запись версии" --> pg
+  panel -- "writer: API" --> pg
+  mcp -- "reader: чтение графа" --> pg
+  jobs -- "читает" --> srcdir
+  mcp -- "source, search_text,<br/>если каталог есть на сервере" --> srcdir
+  jobs --> blobs
+  jobs --> ext
+  mcp -- "LSP" --> ext
+  gl -- "webhook" --> panel
+  panel -- "зеркало и tree" --> gldata
+  jobs -- "индексирует tree" --> gldata
+  cli -- "ingest, init-db" --> pg
+  cli -- "connect: токен + .cursor/mcp.json" --> tokenf
+
+  admin --> inno --> setup
+  admin --> settings
+  admin --> service
+  settings -- "HTTPS/HTTP /api/admin/*,<br/>сессия администратора" --> panel
+  service -- "запуск и остановка процесса" --> panel
+  service -- "docker compose, docker exec,<br/>bootstrap схемы, первый админ" --> pg
+  setup -- "проверка тома, bootstrap схемы,<br/>первый администратор" --> pg
+
+  classDef person fill:#08427b,stroke:#052e56,color:#fff
+  classDef agent fill:#6b2fa3,stroke:#45196e,color:#fff
+  classDef cont fill:#438dd5,stroke:#2e6295,color:#fff
+  classDef ext fill:#6b6b6b,stroke:#444,color:#fff
+  classDef db fill:#2f7d4f,stroke:#1d5233,color:#fff
+  class dev,admin person
+  class agent agent
+  class ui,tauri,bridge,panel,mcp,worker,jobs,cli,inno,setup,settings,service cont
+  class ide,ext ext
+  class pg,srcdir,blobs,tokenf,workcopy,gldata db
+  class gl ext
+  </pre></div>
+
+  <table>
+    <tr><th>Контейнер</th><th>Исполняемый файл / режим</th><th>Технология</th><th>Ответственность</th><th>Исходники</th></tr>
+    <tr><td>Панель + HTTP API</td><td><code>Zelk_mcp-server.exe</code>, порт <code>server.port = 8765</code></td><td>Rust, Axum, Tokio, rustls</td><td>Вход по логину и паролю (сессии на 12 часов, 5 неудач за 15 минут блокируют попытки), роли admin и user, права на проекты, JSON API для Desktop и <code>Zelk-settings</code>, индексация, личные MCP-токены, откат версий, webhook GitLab, типизированный просмотр базы, запись <code>config.toml</code> по <code>/api/admin/settings</code></td><td><code>crates/zelk-panel/src/main.rs</code></td></tr>
+    <tr><td>MCP HTTP-сервер</td><td>тот же exe, порт <code>mcp.port = 9020</code></td><td>Rust, Axum, JSON-RPC 2.0, SSE</td><td>Аутентификация токеном, 22 инструмента чтения графа, кэш, семафоры тяжёлых вызовов, журнал вызовов. Если каталога нет на сервере, <code>source</code> и <code>search_text</code> отдают <code>freshness=local</code></td><td><code>crates/mcp-server/src/lib.rs</code>, <code>tools.rs</code></td></tr>
+    <tr><td>Песочница <code>code</code></td><td>тот же exe с <code>--code-worker</code></td><td>Boa (JS-движок), Windows Job Object</td><td>Исполняет JS-программу агента; вызовы графа проксирует родителю, к БД доступа не имеет</td><td><code>crates/mcp-server/src/code.rs</code></td></tr>
+    <tr><td>Индексация</td><td>фоновая задача панели, CLI <code>ingest</code> или <code>gitlab_build</code></td><td>Rust, Rayon, zstd</td><td>Сканирование, хеши, разбор, связывание, запись и публикация версии; для GitLab — зеркало и рабочий каталог ветки</td><td><code>crates/graph-indexer</code>, <code>crates/extractors</code></td></tr>
+    <tr><td>CLI</td><td><code>Zelk_mcp.exe</code></td><td>Rust</td><td>Администрирование из консоли; без аргументов открывает окно настроек</td><td><code>crates/graph-indexer/src/main.rs</code></td></tr>
+    <tr><td>Desktop UI</td><td>WebView окна Tauri; в разработке <code>127.0.0.1:1420</code></td><td>React 19, Vite, TypeScript</td><td>Интерфейс пользователя; данные только через HTTP API панели. Проекты, версии (закрепление), качество (доверие, Python, загрузка индексаторов SCIP), GitLab и просмотр базы («Настройки», <code>DatabasePanel.tsx</code>) живут в окне</td><td><code>apps/desktop/src/App.tsx</code>, <code>QualityTools.tsx</code>, <code>GitlabConnect.tsx</code>, <code>DatabasePanel.tsx</code>, <code>contracts.ts</code></td></tr>
+    <tr><td>Desktop host</td><td><code>zelk-desktop.exe</code></td><td>Tauri 2, плагин dialog</td><td>Шесть команд: статус и регистрация IDE (Cursor, Codex, Claude Desktop), запись токена проекта, адрес установленного сервера (<code>client.json</code>), чтение и запись сессии входа в хранилище учётных данных (имена команд остались от токена панели)</td><td><code>apps/desktop/src-tauri/src/main.rs</code>, <code>ide.rs</code></td></tr>
+    <tr><td>MCP-мост</td><td><code>zelk-desktop.exe --bridge</code></td><td>Rust, stdio, HTTP/1.1 и rustls</td><td>Транспорт stdio ↔ HTTP/HTTPS; проект по открытым папкам и <code>.mcpgraph/token</code>; локально дочитывает <code>source</code> и выполняет <code>search_text</code></td><td><code>bridge.rs</code>, <code>local_read.rs</code>, <code>local_find.rs</code></td></tr>
+    <tr><td>PostgreSQL</td><td>Docker <code>127.0.0.1:5433</code> или native <code>5432</code></td><td>PostgreSQL 15+ (в Docker по выбору 16–19, по умолчанию <code>18.6-alpine</code>)</td><td>Версии графа, overlay-слои, пользователи и сессии, права на проекты, токены, задания, досье, аудит, справочник платформы, вершины веток GitLab</td><td><code>schema.sql</code>, <code>migrations/*.sql</code> (0002–0020)</td></tr>
+    <tr><td>Мастер и применение настроек</td><td><code>Zelk_mcp-setup.exe --apply</code>, <code>--start</code></td><td>Inno Setup, Rust</td><td>Слияние с существующими <code>.env</code> и <code>config.toml</code>, проверка тома (контейнер поднимается до проверки пароля), запись настроек с копией <code>*.bak</code>, первый администратор, автозапуск</td><td><code>crates/setup</code>, <code>installer/zelk.iss</code></td></tr>
+    <tr><td>Окно настроек</td><td><code>Zelk-settings.exe</code></td><td>Rust, egui, reqwest</td><td>HTTP-клиент администратора: пользователи, права, токены, настройки, журнал. К файлам и Docker доступа нет</td><td><code>crates/zelk-settings</code></td></tr>
+    <tr><td>Служебная утилита</td><td><code>Zelk-service.exe</code></td><td>Rust, консоль</td><td>Запуск и остановка сервера и базы, состояние, первый администратор, сброс паролей, пересоздание базы, смена версии PostgreSQL</td><td><code>crates/zelk-service</code></td></tr>
+  </table>
+</section>
+
+<!-- ============================================================ -->
+<section id="c3-server">
+  <h2>Уровень 3 — Компоненты сервера (панель и MCP)</h2>
+  <div class="diagram"><pre class="mermaid">
+flowchart TB
+  bridge["MCP-мост / прокси / IDE"]
+  ui["Desktop UI"]
+
+  subgraph exe["Zelk_mcp-server.exe"]
+    direction TB
+    subgraph panelc["Панель :8765 — crates/zelk-panel"]
+      guard["guard + cors<br/><small>Host/Origin через zelk_server::authorize,<br/>сессия логина и пароля, роль admin/user;<br/>webhook GitLab — свой секрет</small>"]
+      api["Обработчики API<br/><small>projects, jobs, token, symbols,<br/>versions, diff, quality, apply,<br/>rollback, GitLab, admin/pg</small>"]
+      accts["accounts.rs<br/><small>/api/auth/login, logout, status;<br/>лимит попыток; /api/admin/users,<br/>grants, tokens, audit</small>"]
+      setapi["settings_api.rs<br/><small>GET/PUT /api/admin/settings,<br/>секреты не возвращаются,<br/>запись config.toml + .bak</small>"]
+      home["Страница проверки<br/><small>home, login, logout: адреса, база,<br/>найденные инструменты</small>"]
+      jobmap["Jobs по UUID<br/><small>фаза и прогресс в памяти</small>"]
+      ing["start_ingest / gitlab_build<br/><small>pipeline::ingest; зеркало GitLab</small>"]
+    end
+    subgraph mcpc["MCP :9020 — crates/mcp-server"]
+      router["router /mcp<br/><small>GET SSE · POST RPC · DELETE сессия</small>"]
+      auth["authenticate<br/><small>Bearer → хеш токена → workspace,<br/>владелец активен и имеет право,<br/>scope graph:read, x-project-id</small>"]
+      sess["Сессии MCP<br/><small>initialize → session ID,<br/>adopt_session после рестарта</small>"]
+      calltool["call_tool<br/><small>проверка имени, семафор<br/>max_heavy_per_project, отмена</small>"]
+      tools["tools::execute<br/><small>диспетчер 22 инструментов,<br/>бюджеты, курсоры, TOON/JSON</small>"]
+      cache["cache<br/><small>ответы опубликованной версии</small>"]
+      schema["schema::validate<br/><small>проверка outputSchema</small>"]
+      cursor["cursor<br/><small>подписанные курсоры страниц</small>"]
+      codec["code.rs<br/><small>родитель: drive_worker</small>"]
+      bslc["bsl.rs + form_sig.rs<br/><small>сессия java -jar bsl-ls lsp</small>"]
+      stext["search_text.rs + source<br/><small>диск сервера или freshness=local;<br/>ядро поиска — local-search</small>"]
+      log["log_call<br/><small>медленные вызовы в БД,<br/>mcp-calls.log</small>"]
+    end
+    gdb["graph-db<br/><small>writer_pool / reader_pool</small>"]
+    cfg["graph-config<br/><small>config.toml</small>"]
+    i18n["i18n<br/><small>Fluent ru / en</small>"]
+    zs["zelk-server<br/><small>authorize, jail, DirectorySource,<br/>Mirror, SecretStore</small>"]
+    ls["local-search<br/><small>поиск по диску, decode_source</small>"]
+  end
+  worker["code-worker<br/><small>Boa JS</small>"]
+  pg[("PostgreSQL")]
+  disk[("Исходники на диске")]
+  jar["bsl-language-server.jar"]
+  gldata[("data/gitlab, data/secrets")]
+
+  ui --> guard --> api
+  guard --> home
+  guard --> accts
+  guard --> setapi
+  accts -- "writer: users, sessions,<br/>grants, tokens" --> gdb
+  setapi --> cfg
+  api --> jobmap
+  api --> ing
+  api -- "writer" --> gdb
+  bridge --> router --> auth --> sess --> calltool --> tools
+  auth -- "reader: токены" --> gdb
+  tools --> cache
+  tools --> schema
+  tools --> cursor
+  tools -- "reader: nav, mcp_read" --> gdb
+  tools --> codec <--> worker
+  tools --> bslc --> jar
+  tools --> stext --> disk
+  stext --> ls
+  calltool --> log
+  gdb --> pg
+  guard --> zs
+  api --> cfg
+  api --> gldata
+  tools --> i18n
+
+  classDef comp fill:#85bbf0,stroke:#5d8ab4,color:#000
+  classDef cont fill:#438dd5,stroke:#2e6295,color:#fff
+  classDef db fill:#2f7d4f,stroke:#1d5233,color:#fff
+  classDef ext fill:#6b6b6b,stroke:#444,color:#fff
+  class guard,api,accts,setapi,home,jobmap,ing,router,auth,sess,calltool,tools,cache,schema,cursor,codec,bslc,stext,log,gdb,cfg,i18n,zs,ls comp
+  class bridge,ui,worker cont
+  class pg,disk,gldata db
+  class jar ext
+  </pre></div>
+  <div class="card">
+    <p><b>Ключевые детали.</b> Панель и MCP — один процесс на двух портах с общим TLS при внешнем адресе. Панель использует <b>writer</b>-соединение и сама запускает индексацию, в том числе сборку GitLab после webhook; MCP работает только на <b>reader</b>-соединении (роль <code>graph_reader</code>). Каждый запрос MCP идёт в отдельной транзакции: <code>nav::read_tx</code> выставляет <code>app.workspace_uid</code> и локальный <code>statement_timeout</code>, а SQL-функции <code>mcp_current_workspace()</code> и <code>mcp_current_version_id()</code> пропускают только опубликованную версию проекта, к которому относится токен. Webhook GitLab обходит сессию входа и проверяет свой секрет <code>X-Gitlab-Token</code>.</p>
+    <p><b>Вход и роли.</b> Пока в базе нет ни одного администратора, панель отвечает только на <code>GET /api/auth/status</code> с <code>needs_admin: true</code>, остальные маршруты — 503. <code>guard</code> находит пользователя по сессии <code>Bearer</code> (хеш в <code>zelk_sessions</code>, срок 12 часов). Только администратору доступны <code>/api/admin/*</code>, <code>POST /api/projects</code> (открыть папку), <code>POST /api/gitlab/projects</code> и удаление проекта. Остальные маршруты <code>/api/projects/{ws}/*</code> требуют права в <code>project_grants</code>: чтение для <code>GET</code> и выпуска своего токена, роль developer и выше для записи. Выключение пользователя гасит его сессии и токены.</p>
+    <p>При тайм-ауте или отмене (<code>notifications/cancelled</code>) вызывается <code>pg_cancel_backend</code>, транзакция откатывается. Тяжёлые обходы (<code>symbol_impact</code>, <code>call_graph</code>, <code>brief</code>) при исчерпании бюджета возвращают <b>частичный</b> результат с причиной <code>time_budget</code> / <code>node_budget</code>, а не ошибку.</p>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="c3-indexer">
+  <h2>Уровень 3 — Компоненты индексации</h2>
+  <div class="diagram"><pre class="mermaid">
+flowchart LR
+  trig["Панель start_ingest,<br/>gitlab_build или CLI ingest"]
+  subgraph gi["crates/graph-indexer"]
+    direction TB
+    scan["scan.rs<br/><small>системные каталоги → .mcpgraphignore<br/>→ GUI-правила → allowlist</small>"]
+    rev["revision.rs<br/><small>Git HEAD или отпечаток<br/>грязного дерева</small>"]
+    pipe["pipeline.rs<br/><small>режим Full / Incremental / Developer,<br/>хеши, кэш синтаксиса, группы,<br/>commit_linked, публикация</small>"]
+    scipr["pipeline/scip_run.rs<br/><small>запуск SCIP по CU</small>"]
+    plat["platform.rs<br/><small>словарь 1С для CU</small>"]
+    gl["gitlab.rs<br/><small>зеркало, prepare_tree,<br/>постоянный каталог tree</small>"]
+  end
+  subgraph ex["crates/extractors"]
+    direction TB
+    adapt["LanguageAdapter<br/><small>detect_compilation_units → classify<br/>→ parse_syntax → bind_group</small>"]
+    onec["onec/*<br/><small>xml, edt, bsl, query, bind, layout</small>"]
+    py["python.rs · go.rs · rust.rs"]
+    brace["brace.rs<br/><small>C# и Java, построчно</small>"]
+    feat["feature.rs<br/><small>Gherkin / Vanessa</small>"]
+    tok["tokens.rs<br/><small>decode_source из local-search</small>"]
+    sem["semantic.rs<br/><small>link: разрешение обращений<br/>по всем группам версии</small>"]
+    model["model.rs<br/><small>символы, рёбра, вхождения</small>"]
+  end
+  sscip["semantic-scip<br/><small>чтение protobuf SCIP<br/>в UTF-8 смещения</small>"]
+  tm["tool-manager<br/><small>поиск и запуск индексаторов,<br/>trust_build, без загрузки</small>"]
+  hbk["hbk-platform<br/><small>.hbk контейнеры, оглавления</small>"]
+  zsrc["zelk-server::DirectorySource"]
+  ls["local-search<br/><small>decode_source</small>"]
+  subgraph db["crates/graph-db"]
+    ingest["ingest.rs<br/><small>задания, файлы, CU, символы,<br/>вхождения, рёбра</small>"]
+    incr["incremental.rs<br/><small>overlay-слой, attach_unchanged_groups,<br/>check_group_refs, копирование рёбер</small>"]
+    pub["publish_version<br/><small>verify_version_integrity</small>"]
+  end
+  pg[("PostgreSQL")]
+  blobs[("blobs/")]
+  src[("Исходники")]
+  scipx["SCIP-индексаторы"]
+  onec1c["Платформа 1С .hbk"]
+  gldata[("data/gitlab/.../tree")]
+
+  trig --> pipe
+  pipe --> scan --> zsrc --> src
+  pipe --> rev
+  pipe --> adapt
+  adapt --> onec & py & brace & feat
+  onec & py & brace & feat --> tok --> ls
+  onec & py & brace & feat --> model
+  pipe --> sem
+  pipe --> scipr --> tm --> scipx
+  scipr --> sscip --> sem
+  pipe --> plat --> hbk --> onec1c
+  plat --> sem
+  pipe --> ingest & incr --> pg
+  pipe --> pub --> pg
+  pipe --> blobs
+  gl --> gldata --> src
+
+  classDef comp fill:#85bbf0,stroke:#5d8ab4,color:#000
+  classDef db fill:#2f7d4f,stroke:#1d5233,color:#fff
+  classDef ext fill:#6b6b6b,stroke:#444,color:#fff
+  classDef cont fill:#438dd5,stroke:#2e6295,color:#fff
+  class scan,rev,pipe,scipr,plat,gl,adapt,onec,py,brace,feat,tok,sem,model,sscip,tm,hbk,zsrc,ls,ingest,incr,pub comp
+  class pg,blobs,src,gldata db
+  class scipx,onec1c ext
+  class trig cont
+  </pre></div>
+
+  <h3>Этапы конвейера <code>pipeline::run</code></h3>
+  <ol class="flow">
+    <li><b>GitLab (если источник задан).</b> Панель подтягивает коммит в зеркало и приводит постоянный каталог <code>data/gitlab/…/tree</code> к нему; дальше работает тот же конвейер по каталогу.</li>
+    <li><b>Сканирование.</b> <code>scan_from_directory</code> собирает файлы, применяя фильтры по порядку: системные каталоги, <code>.mcpgraphignore</code>, GUI-правила проекта, allowlist расширений.</li>
+    <li><b>Выбор режима.</b> Инкремент возможен, если есть текущая версия, совпадают версия онтологии и отпечаток фильтров, не наступил каждый 20-й «теневой» полный проход и доля изменений ниже <code>full_rebuild_threshold = 0.30</code>. Иначе — полная сборка.</li>
+    <li><b>Хеши.</b> Файлы с прежними размером и mtime переиспользуют старый SHA-256, остальные хешируются параллельно (Rayon). Если изменений нет — <code>noop_report</code> без новой версии.</li>
+    <li><b>Ревизия.</b> <code>revision::capture</code> фиксирует Git-коммит или отпечаток рабочего дерева.</li>
+    <li><b>Единицы компиляции (CU).</b> Адаптеры обнаруживают CU (для 1С — по <code>Configuration.xml</code>/<code>.mdo</code>, ключ <code>1c:main</code>; расширения получают <code>base_cu</code>), классифицируют файлы, строят группы.</li>
+    <li><b>Синтаксис с кэшем.</b> Ключ артефакта = blob + формат + адаптер + хеш опций. Промахи разбираются параллельно, результат сжимается JSON+zstd в <code>parse_artifacts</code>.</li>
+    <li><b>bind_group.</b> Для каждой группы — символы, объявления, «сырые» обращения, связи метаданных.</li>
+    <li><b>Ранняя публикация (опционально).</b> При <code>fast_publish = auto</code> и долгом прошлом связывании сначала публикуется версия с <code>PendingSemantic</code>, затем строится полная.</li>
+    <li><b>Семантика.</b> Словарь платформы 1С для CU 1С, SCIP для остальных; <code>semantic::link</code> разрешает адресатов по всем группам.</li>
+    <li><b>Запись.</b> <code>commit_linked</code>: стабильные logical ID, выбор overlay-слоя или полной версии, массовая заливка в одной writer-транзакции в режиме <code>session_replication_role=replica</code>, затем <code>check_version_references</code>. Для слоя неизменённые группы базы фиксируются в <code>version_group_refs</code> (<code>attach_unchanged_groups</code>, <code>check_group_refs</code>).</li>
+    <li><b>Публикация.</b> <code>publish_version</code> проверяет инварианты (<code>verify_version_integrity</code>); при нарушениях версия остаётся неопубликованной. После успеха обновляются досье и выполняется ротация версий (<code>keep_last_versions</code>).</li>
+  </ol>
+</section>
+
+<!-- ============================================================ -->
+<section id="c3-client">
+  <h2>Уровень 3 — Компоненты клиента (Desktop и MCP-мост)</h2>
+  <div class="diagram"><pre class="mermaid">
+flowchart TB
+  dev(["👤 Разработчик"])
+  agent(["🤖 AI-агент"])
+  subgraph react["apps/desktop/src — React"]
+    app["App.tsx<br/><small>состояние, экраны, эффекты опроса<br/>заданий каждые 1,5 с</small>"]
+    dbp["DatabasePanel.tsx<br/><small>белый список таблиц,<br/>типизированные операции</small>"]
+    apiF["api / readJson<br/><small>fetch settings.server + path,<br/>Bearer сессии входа;<br/>экран входа, needs_admin</small>"]
+    ls[("localStorage<br/><small>URL панели, тема, проект</small>")]
+    inv["invoke Tauri"]
+  end
+  subgraph host["apps/desktop/src-tauri"]
+    main["main.rs<br/><small>6 команд, плагин dialog,<br/>флаг --bridge, сессия входа в keyring</small>"]
+    ide["ide.rs<br/><small>регистрация моста в Cursor,<br/>Codex и Claude Desktop;<br/>write_project_token, ignore_token</small>"]
+    perm["capabilities/default.json<br/>permissions/zelk.toml<br/><small>ACL на 6 команд</small>"]
+    br["bridge.rs<br/><small>Session: roots/list, отложенные запросы,<br/>find_project, read_token, forward,<br/>HTTP и HTTPS, chunked / SSE</small>"]
+    lr["local_read.rs<br/><small>дочитывает source с диска,<br/>свежесть по SHA-256</small>"]
+    lf["local_find.rs<br/><small>search_text по рабочей копии,<br/>курсоры local:…</small>"]
+  end
+  ideapp["IDE"]
+  cfgfiles[("~/.cursor/mcp.json<br/>~/.codex/config.toml<br/>claude_desktop_config.json<br/>правила агента")]
+  projfiles[("&lt;проект&gt;/.mcpgraph/token<br/>.cursor/rules/Zelk_mcp.mdc<br/>.gitignore")]
+  clientjson[("client.json<br/><small>рядом с exe</small>")]
+  workcopy[("Рабочая копия проекта")]
+  panel["Панель :8765"]
+  mcp["MCP :9020/mcp"]
+
+  dev --> app
+  app --> dbp
+  app --> apiF --> panel
+  dbp --> apiF
+  app --> ls
+  app --> inv --> perm --> main
+  main --> ide
+  ide --> cfgfiles
+  ide --> projfiles
+  main --> clientjson
+  agent --> ideapp
+  ideapp -- "запускает zelk-desktop --bridge,<br/>stdio" --> br
+  br -- "ищет вверх по родителям" --> projfiles
+  br -- "обновляет правила" --> projfiles
+  br -- "POST Bearer + x-project-id" --> mcp
+  br --> lr --> workcopy
+  br --> lf --> workcopy
+  cfgfiles -. "команда запуска моста" .-> ideapp
+
+  classDef comp fill:#85bbf0,stroke:#5d8ab4,color:#000
+  classDef db fill:#2f7d4f,stroke:#1d5233,color:#fff
+  classDef cont fill:#438dd5,stroke:#2e6295,color:#fff
+  classDef person fill:#08427b,color:#fff
+  classDef agent fill:#6b2fa3,color:#fff
+  classDef ext fill:#6b6b6b,color:#fff
+  class app,dbp,apiF,inv,main,ide,perm,br,lr,lf comp
+  class ls,cfgfiles,projfiles,clientjson,workcopy db
+  class panel,mcp cont
+  class dev person
+  class agent agent
+  class ideapp ext
+  </pre></div>
+  <div class="card">
+    <p><b>Как мост выбирает проект.</b> После <code>initialize</code> мост запрашивает у IDE <code>roots/list</code>; пока корни неизвестны, запросы с ID откладываются. Затем <code>find_project</code> ищет <code>.mcpgraph/token</code> в открытой папке и вверх по родителям (если корней нет — от cwd; дополнительно смотрит открытые окна в <code>storage.json</code> Cursor). Из файла читаются <code>token</code>, <code>project_id</code>, <code>mcp_url</code>, <code>stacks</code>. При смене корней мост отправляет агенту <code>notifications/tools/list_changed</code>. Без токена мост отвечает только на <code>initialize</code>.</p>
+    <p><b>Локальное чтение.</b> Адрес сервера может быть <code>http://</code> или <code>https://</code>. Если ответ <code>source</code> приходит с <code>freshness=local</code>, <code>local_read.rs</code> берёт текст из рабочей копии и сверяет SHA-256 с хешем индекса. Если <code>search_text</code> приходит с объектом <code>local_search</code>, <code>local_find.rs</code> ищет по диску через крейт <code>local-search</code> и сам ведёт страницы курсорами <code>local:…</code>.</p>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="c3-db">
+  <h2>Уровень 3 — База данных и доступ к ней</h2>
+  <div class="diagram"><pre class="mermaid">
+flowchart LR
+  subgraph gdb["crates/graph-db — запросы в sql/&lt;модуль&gt;/*.sql"]
+    lib["lib.rs<br/><small>bootstrap, connect, пулы,<br/>publish / rollback / fail / archive</small>"]
+    mig["migrations.rs<br/><small>19 встроенных миграций<br/>0002 … 0020</small>"]
+    usr["users.rs<br/><small>пользователи, сессии, права,<br/>личные токены, первый админ</small>"]
+    ingest["ingest.rs + incremental.rs<br/><small>запись версий и слоёв,<br/>version_group_refs</small>"]
+    nav["nav.rs<br/><small>поиск, вызовы, ссылки,<br/>impact, call_graph, brief</small>"]
+    mread["mcp_read.rs<br/><small>sql/mcp/*.sql</small>"]
+    ui["ui.rs + inventory.rs<br/><small>sql/ui/*.sql</small>"]
+    acc["access.rs<br/><small>токены, роли,<br/>versions_belong_to_workspace</small>"]
+    rel["release.rs<br/><small>webhook, слои, аудит</small>"]
+    adm["admin.rs<br/><small>белый список таблиц,<br/>zelk_admin_apply</small>"]
+  end
+  subgraph pg["PostgreSQL code_graph"]
+    direction TB
+    roles["Роли<br/><small>postgres — админ, bootstrap<br/>graph_writer — индексатор, панель<br/>graph_reader — MCP</small>"]
+    core[("Ядро графа<br/><small>workspaces, graph_versions,<br/>files, compilation_units,<br/>symbols, declarations,<br/>symbol_occurrences, edges</small>")]
+    layer[("Overlay и кэш<br/><small>version_groups, tombstones,<br/>version_group_refs, blobs,<br/>parse_artifacts</small>")]
+    views[("Витрины и функции<br/><small>v_current_*, graph_effective_edges,<br/>mcp_current_workspace,<br/>mcp_current_version_id,<br/>verify_version_integrity,<br/>publish_version, rollback</small>")]
+    users[("Доступ<br/><small>zelk_users, zelk_sessions,<br/>project_grants, mcp_access_tokens,<br/>access_audit</small>")]
+    meta[("Служебные<br/><small>jobs, agent_claims,<br/>dossiers, platform_symbols,<br/>gitlab_branch_tips, gitlab_deliveries,<br/>pg_ui_audit, call log</small>")]
+  end
+  lib --> mig
+  lib --> roles
+  ingest --> core & layer
+  nav --> views
+  mread --> views & meta
+  ui --> core
+  acc --> users
+  usr --> users
+  views --> core & layer
+  rel --> meta
+  adm --> meta
+
+  classDef comp fill:#85bbf0,stroke:#5d8ab4,color:#000
+  classDef db fill:#2f7d4f,stroke:#1d5233,color:#fff
+  class lib,mig,usr,ingest,nav,mread,ui,acc,rel,adm,roles comp
+  class core,layer,views,meta,users db
+  </pre></div>
+  <div class="card">
+    <p><b>Версии и overlay.</b> Каждая версия хранит свои строки. Инкрементальный слой (<code>incremental</code>) хранит только изменённые группы файлов и tombstones удалённых; действующий граф слоя = строки слоя + незатенённые группы базовой версии. Это вычисляют витрины <code>v_current_*</code> и функция <code>graph_effective_edges</code>.</p>
+    <p><b>Принцип «весь SQL в graph-db».</b> Остальные крейты вызывают типизированные функции; тест <code>production_sql_stays_in_graph_db</code> следит за соглашением. Запуск БД: <code>schema.sql</code> → <code>migrations::apply_pending</code> (0002–0020) → установка паролей ролей → два пула соединений. Интерфейс администратора читает только таблицы из <code>admin::TABLES</code> и меняет служебные данные через <code>zelk_admin_apply</code>.</p>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="flows">
+  <h2>Сценарии взаимодействия</h2>
+
+  <h3>1. Агент вызывает инструмент через MCP-мост</h3>
+  <div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor A as 🤖 AI-агент
+  participant I as IDE Cursor
+  participant B as MCP-мост --bridge
+  participant F as .mcpgraph/token
+  participant M as MCP :9020/mcp
+  participant T as tools.rs
+  participant D as PostgreSQL reader
+  I->>B: запуск процесса, initialize по stdio
+  B-->>I: результат initialize
+  B->>I: roots/list
+  I-->>B: открытые папки
+  B->>F: find_project вверх по родителям
+  F-->>B: token, project_id, mcp_url, stacks
+  A->>I: вызвать brief для символа
+  I->>B: tools/call brief
+  B->>M: HTTP POST, Bearer token, x-project-id
+  M->>D: хеш токена, scope graph:read
+  D-->>M: workspace проекта
+  M->>M: сессия, семафор тяжёлых вызовов
+  M->>T: execute brief
+  T->>T: проверка кэша опубликованной версии
+  T->>D: BEGIN, set app.workspace_uid, statement_timeout
+  D-->>T: досье, callers, callees, impact, sdk
+  T->>T: schema validate, формат TOON
+  T-->>M: structuredContent и текст
+  M-->>B: JSON или SSE
+  B->>B: если source или search_text с freshness=local, дочитать рабочую копию
+  B-->>I: ответ по stdio
+  I-->>A: результат инструмента
+  </pre></div>
+
+  <h3>2. Разработчик подключает проект к IDE</h3>
+  <div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as 👤 Разработчик
+  participant R as Desktop UI React
+  participant H as Tauri host
+  participant P as Панель :8765
+  participant D as PostgreSQL
+  participant FS as Файлы проекта и IDE
+  U->>R: Настройки, включить IDE
+  R->>H: invoke ide_set
+  H->>FS: запись моста в mcp.json, config.toml Codex или claude_desktop_config.json и правила агента
+  U->>R: Создать токен проекта (нужно право на проект)
+  R->>P: POST /api/projects/id/token, Bearer сессии
+  P->>D: личный токен, principal = логин, хранится хеш
+  P-->>R: token, mcp_url, stacks
+  R->>H: invoke write_project_token
+  H->>FS: .mcpgraph/token и .cursor/rules/Zelk_mcp.mdc
+  H->>FS: попытка добавить .mcpgraph/token в .gitignore
+  H-->>R: готово
+  </pre></div>
+
+  <h3>3. Открытие проекта и индексация</h3>
+  <div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as 👤 Разработчик
+  participant R as Desktop UI
+  participant P as Панель
+  participant G as pipeline ingest
+  participant X as extractors и SCIP
+  participant D as PostgreSQL writer
+  U->>R: Выбрать папку через диалог Tauri (только администратор)
+  R->>P: POST /api/projects
+  P->>D: ensure_workspace
+  P->>G: start_ingest в фоне
+  P-->>R: job id
+  loop каждые 1,5 с
+    R->>P: GET /api/projects/ws/jobs
+    P-->>R: фаза и прогресс
+  end
+  G->>D: задание, резерв проекта и слота сборки
+  G->>G: scan, хеши, выбор Full или Incremental
+  G->>X: detect CU, parse_syntax с кэшем, bind_group
+  G->>X: SCIP или словарь 1С, semantic link
+  G->>D: commit_linked, заливка в одной транзакции
+  G->>D: check_version_references
+  G->>D: publish_version и verify_version_integrity
+  D-->>G: published или нарушения
+  G->>P: фаза ready или failed
+  </pre></div>
+
+  <h3>4. Инструмент code — JS-программа агента</h3>
+  <div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor A as 🤖 AI-агент
+  participant M as MCP code.rs
+  participant W as code-worker Boa
+  participant T as tools execute_named
+  participant D as PostgreSQL
+  A->>M: tools/call code, program до 8000 символов
+  M->>W: spawn exe --code-worker, чистое окружение, Job Object 256 МиБ
+  M->>W: кадр с программой
+  loop не более 8 вызовов, до 15 с
+    W->>M: кадр tool, например references
+    M->>T: выполнить на своём соединении
+    T->>D: чтение графа зафиксированной версии
+    D-->>T: строки
+    T-->>M: результат
+    M-->>W: кадр ответа
+  end
+  W->>M: кадр done
+  M-->>A: execution, result, calls, logs, truncated
+  </pre></div>
+
+  <h3>5. Откат и применение версии графа</h3>
+  <div class="card">
+    <p><b>Откатить</b> — <code>POST /api/projects/{ws}/rollback</code> меняет указатель текущей версии через SQL-функцию <code>rollback_to_version</code>. <b>Применить</b> — <code>POST /api/projects/{ws}/apply</code>: для источника <code>gitlab</code> сдвигает слой на принятый tip ветки, для каталога запускает переиндексацию. Оба ответа содержат <code>files_changed: false</code>: Zelk никогда не трогает файлы проекта, откат кода — задача Git.</p>
+  </div>
+
+  <h3>6. Установка сервера</h3>
+  <div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor Ad as 🛠 Администратор
+  participant In as Inno Setup
+  participant S as Zelk_mcp-setup --apply
+  participant Dk as Docker или PostgreSQL
+  participant P as Zelk_mcp-server.exe
+  Ad->>In: мастер: первый администратор, режим, версия PostgreSQL 16–19, порты, пароли
+  In->>In: копирование бинарников
+  In->>S: временный JSON ответов
+  S->>S: слияние с прежними .env и config.toml, проверка ответов
+  S->>Dk: docker manifest inspect образа, проверка тома (сценарий 10)
+  S->>S: config.toml, .env, docker-compose.yml, install.json, копии .bak
+  S->>S: Zelk-пароли.txt, права только владельцу
+  Note over S: клиентская установка пишет только client.json
+  S->>Dk: docker compose up, ожидание TCP
+  S->>Dk: bootstrap: schema.sql, миграции 0002–0020, пароли ролей
+  S->>P: start_panel, panel.pid, panel.log
+  P-->>S: порт готов
+  S->>Dk: create_first_admin, Argon2-хеш пароля
+  Note over Ad,P: дальше сервером управляет Zelk-service: start, stop, db-start, db-stop, status
+  </pre></div>
+
+  <h3>7. Сборка проекта GitLab по webhook</h3>
+  <div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant G as GitLab
+  participant P as Панель
+  participant M as Зеркало и tree
+  participant I as pipeline ingest
+  participant D as PostgreSQL writer
+  G->>P: POST /api/webhooks/gitlab/ws, X-Gitlab-Token, Event-UUID
+  P->>P: сверка секрета, только Push Hook
+  P->>D: accept_webhook, вершина ветки
+  D-->>P: accepted или дубликат
+  P->>M: fetch коммита, sync_tree
+  P->>I: обычная индексация каталога tree
+  I->>D: commit_linked, publish_version
+  </pre></div>
+
+  <h3>8. Вход пользователя и сессия</h3>
+  <div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as 👤 Пользователь
+  participant C as Desktop или Zelk-settings
+  participant P as Панель accounts.rs
+  participant D as PostgreSQL
+  C->>P: GET /api/auth/status
+  P->>D: admin_count
+  alt администратора нет
+    P-->>C: needs_admin true
+    C-->>U: выполните Zelk-service create-admin
+  else администратор есть
+    U->>C: логин и пароль
+    C->>P: POST /api/auth/login
+    P->>P: лимит: 5 неудач за 15 минут по логину и адресу
+    P->>D: пользователь, проверка Argon2, is_active
+    P->>D: open_session, хеш токена, срок 12 часов
+    P-->>C: token, login, display_name, is_admin
+    Note over C: Desktop хранит сессию в keyring, Zelk-settings только в памяти
+    C->>P: запросы с Bearer сессии
+    P->>P: guard: роль admin или право в project_grants
+  end
+  </pre></div>
+
+  <h3>9. Выдача права на проект и личного MCP-токена</h3>
+  <div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor Ad as 🛠 Администратор
+  participant S as Zelk-settings
+  participant P as Панель
+  participant D as PostgreSQL
+  actor U as 👤 Разработчик
+  participant M as MCP :9020
+  Ad->>S: Пользователи, создать логин и пароль
+  S->>P: POST /api/admin/users
+  Ad->>S: Право на проект: read_only, developer или admin
+  S->>P: PUT /api/admin/grants
+  P->>D: project_grants и запись в аудит
+  U->>P: POST /api/projects/ws/token из Desktop
+  P->>D: mcp_access_tokens, principal = логин
+  U->>M: агент вызывает tools/call с токеном
+  M->>D: токен жив, пользователь активен, zelk_grant_allows
+  M->>D: record_access в access_audit
+  Note over Ad,D: выключение пользователя гасит его сессии и токены
+  </pre></div>
+
+  <h3>10. Переустановка поверх существующего тома</h3>
+  <div class="diagram"><pre class="mermaid">
+sequenceDiagram
+  autonumber
+  participant S as Zelk_mcp-setup --apply
+  participant Dk as Docker
+  participant V as Том code-graph_code_graph_pgdata
+  S->>Dk: docker volume inspect
+  alt тома нет
+    S->>S: обычная установка
+  else том есть, действие «стереть»
+    S->>Dk: rm -f контейнера и volume rm
+  else том есть
+    alt контейнер есть
+      S->>Dk: docker start
+    else есть docker-compose.yml
+      S->>Dk: docker compose up -d
+    else нет ничего
+      S->>Dk: временный контейнер над томом
+    end
+    S->>Dk: pg_isready до 60 с, иначе хвост журнала
+    S->>V: вход с паролем из .env или мастера
+    alt пароль подошёл
+      S->>S: продолжить
+    else отказ 28P01 и выбран сброс
+      S->>Dk: docker exec psql ALTER ROLE, локальный сокет trust
+    else отказ без сброса
+      S-->>S: ошибка с тремя вариантами действий
+    end
+    S->>Dk: удалить временный контейнер
+  end
+  </pre></div>
+</section>
+
+<!-- ============================================================ -->
+<section id="tools">
+  <h2>MCP-инструменты, доступные агенту</h2>
+  <p class="muted">Список из <code>tools::known</code>. <span class="tag t-heavy">тяжёлый</span> — ограничен семафором <code>max_heavy_per_project = 2</code>.</p>
+  <table>
+    <tr><th>Инструмент</th><th>Назначение</th><th>Источник данных</th><th>Флаги</th></tr>
+    <tr><td><code>status</code></td><td>Версия графа, состояние индекса, языки</td><td>PostgreSQL</td><td></td></tr>
+    <tr><td><code>workspace_symbols</code></td><td>Поиск символов: имя, FQN, токены, русский FTS, ранжирование по tier</td><td>v_current_symbols</td><td><span class="tag t-heavy">тяжёлый</span></td></tr>
+    <tr><td><code>symbols</code></td><td>Символы файла или по списку</td><td>sql/mcp</td><td></td></tr>
+    <tr><td><code>definition</code></td><td>Досье определения: объявления, подписки, дети</td><td>DOSSIER_SQL</td><td></td></tr>
+    <tr><td><code>brief</code></td><td>Сводка одним вызовом: dossier, callers, callees, impact, sdk</td><td>nav::brief</td><td><span class="tag t-heavy">тяжёлый</span></td></tr>
+    <tr><td><code>references</code></td><td>Использования символа: запись / чтение / все</td><td>v_current_edges</td><td><span class="tag t-heavy">тяжёлый</span></td></tr>
+    <tr><td><code>incoming_calls</code></td><td>Кто вызывает, с порогом уверенности</td><td>v_current_edges</td><td><span class="tag t-heavy">тяжёлый</span></td></tr>
+    <tr><td><code>outgoing_calls</code></td><td>Что вызывает символ</td><td>v_current_edges</td><td><span class="tag t-heavy">тяжёлый</span></td></tr>
+    <tr><td><code>call_graph</code></td><td>Обход CALLS / POSSIBLY_CALLS до глубины 3</td><td>nav::call_graph</td><td><span class="tag t-heavy">тяжёлый</span></td></tr>
+    <tr><td><code>symbol_impact</code></td><td>Анализ влияния изменения до глубины 4, накопленная уверенность</td><td>nav::symbol_impact</td><td><span class="tag t-heavy">тяжёлый</span></td></tr>
+    <tr><td><code>integrity_audit</code></td><td>Неразрешённые обращения, устаревшее, изменения</td><td>sql/mcp/audit_*</td><td><span class="tag t-heavy">тяжёлый</span></td></tr>
+    <tr><td><code>source</code></td><td>Текст символа, до 400 строк / 48 КиБ, метка свежести. Если каталога нет на сервере — координаты и <code>freshness=local</code>, текст дочитывает мост</td><td>Диск сервера или рабочая копия моста + хеш</td><td></td></tr>
+    <tr><td><code>search_text</code></td><td>Буквальный поиск по текущему диску с привязкой к символу. Без каталога на сервере поиск выполняет мост (<code>local-search</code>)</td><td>Диск сервера или рабочая копия моста</td><td><span class="tag t-heavy">тяжёлый</span></td></tr>
+    <tr><td><code>claims</code></td><td>Захват / освобождение файлов между агентами</td><td>agent_claims</td><td></td></tr>
+    <tr><td><code>code</code></td><td>JS-программа над инструментами графа</td><td>Boa в дочернем процессе</td><td><span class="tag t-heavy">тяжёлый</span></td></tr>
+    <tr><td><code>sdk_search</code>, <code>sdk_info</code>, <code>sdk_members</code></td><td>Справочник платформы 1С (только для стека 1С)</td><td>platform_symbols</td><td></td></tr>
+    <tr><td><code>diagnostics</code>, <code>hover</code>, <code>code_actions</code>, <code>signature_help</code></td><td>BSL через bsl-language-server; сигнатуры методов форм</td><td>LSP + SDK</td><td><span class="tag t-heavy">тяжёлый</span></td></tr>
+  </table>
+  <div class="note">Ответ каждого инструмента проверяется по <code>outputSchema</code>, несёт версию графа и признак усечения. Текстовая часть по умолчанию в компактном формате TOON (<code>mcp.text_format</code>). Курсоры страниц подписаны секретом процесса.</div>
+</section>
+
+<!-- ============================================================ -->
+<section id="api">
+  <h2>HTTP API панели (для Desktop)</h2>
+  <table>
+    <tr><th>Метод и путь</th><th>Что делает</th></tr>
+    <tr><td><code>GET /api/status</code></td><td>Адрес, состояние БД и MCP</td></tr>
+    <tr><td><code>GET /</code>, <code>POST /login</code>, <code>POST /logout</code></td><td>Страница проверки сервера. Вход по логину и паролю ставит HttpOnly-cookie сессии; на JSON-маршруты cookie не действует, там нужен <code>Authorization: Bearer</code></td></tr>
+    <tr><td><code>GET /api/auth/status</code></td><td>Без входа: <code>needs_admin</code>. С сессией: логин, имя, <code>is_admin</code></td></tr>
+    <tr><td><code>POST /api/auth/login</code>, <code>POST /api/auth/logout</code></td><td>Вход по логину и паролю, сессия на 12 часов; выход гасит сессию</td></tr>
+    <tr><td><code>GET/POST /api/admin/users</code>, <code>POST …/{login}/password</code>, <code>POST …/{login}/active</code>, <code>DELETE …/{login}</code></td><td>Пользователи: список, создание, смена пароля, включение и выключение, удаление. Только администратор</td></tr>
+    <tr><td><code>GET/PUT/DELETE /api/admin/grants</code></td><td>Права на проекты: <code>read_only</code>, <code>developer</code>, <code>admin</code></td></tr>
+    <tr><td><code>GET/POST /api/admin/tokens</code>, <code>POST …/{id}/revoke</code></td><td>Личные MCP-токены пользователей: список без хешей, выпуск (секрет показывается один раз), отзыв</td></tr>
+    <tr><td><code>GET/PUT /api/admin/settings</code></td><td>Настройки сервера; секреты отдаются только как «задан / не задан», запись <code>config.toml</code> с копией и признаком «нужен перезапуск»</td></tr>
+    <tr><td><code>GET /api/admin/audit</code></td><td>Журналы <code>access_audit</code> и <code>pg_ui_audit</code></td></tr>
+    <tr><td><code>GET /api/projects</code></td><td>Проекты, на которые у пользователя есть право (администратору — все); для проекта из GitLab — адрес и ветка (токен не отдаётся)</td></tr>
+    <tr><td><code>POST /api/projects</code></td><td>Проверить каталог (<code>server.allowed_roots</code>), создать workspace, запустить индексацию</td></tr>
+    <tr><td><code>GET /api/projects/{ws}/jobs</code></td><td>Прогресс текущего задания и последняя ошибка</td></tr>
+    <tr><td><code>POST /api/projects/{ws}/token</code></td><td>Выпустить личный токен MCP текущего пользователя (нужно право на проект) и вернуть URL и стеки</td></tr>
+    <tr><td><code>GET /api/projects/{ws}/symbols?q=</code></td><td>До 30 имён текущей версии, от 2 символов</td></tr>
+    <tr><td><code>GET /api/projects/{ws}/symbols/{id}</code></td><td>Карточка: до 8 входящих и 8 исходящих рёбер</td></tr>
+    <tr><td><code>GET /api/projects/{ws}/versions</code></td><td>Список версий графа с признаками «текущая» и «закреплена»</td></tr>
+    <tr><td><code>POST /api/projects/{ws}/versions/{id}/pin</code></td><td>Закрепить или открепить версию (<code>{"pinned": bool}</code>); закреплённую нельзя удалить</td></tr>
+    <tr><td><code>GET /api/projects/{ws}/tools</code></td><td>Доверие к проекту, выбранный Python, найденные интерпретаторы, индексаторы SCIP и возможность их скачать</td></tr>
+    <tr><td><code>POST /api/projects/{ws}/tools</code></td><td>Сохранить доверие (<code>save=trust</code>) или интерпретатор Python (<code>save=python</code>)</td></tr>
+    <tr><td><code>POST /api/projects/{ws}/tools/fetch</code></td><td>Скачать закреплённый архив индексатора SCIP по известному SHA-256</td></tr>
+    <tr><td><code>GET /api/projects/{ws}/diff?base=&amp;head=</code></td><td>Сравнение двух версий; обе версии должны принадлежать проекту</td></tr>
+    <tr><td><code>GET /api/projects/{ws}/quality</code></td><td>Статусы языков: complete / partial / failed / unavailable</td></tr>
+    <tr><td><code>POST /api/projects/{ws}/apply</code></td><td>Синхронизировать слой или переиндексировать</td></tr>
+    <tr><td><code>POST /api/projects/{ws}/rollback</code></td><td>Сделать текущей предыдущую версию</td></tr>
+    <tr><td><code>DELETE /api/projects/{ws}</code></td><td>Удалить проект и данные графа (файлы не трогаются)</td></tr>
+    <tr><td><code>DELETE /api/projects/{ws}/versions/{id}</code></td><td>Удалить версию графа</td></tr>
+    <tr><td><code>POST /api/gitlab/projects</code></td><td>Подключить репозиторий GitLab: зеркало, каталог <code>tree</code>, проект, индексация</td></tr>
+    <tr><td><code>POST /api/webhooks/gitlab/{ws}</code></td><td>Push Hook: секрет <code>X-Gitlab-Token</code>, идемпотентность по <code>X-Gitlab-Event-UUID</code>, сборка ветки проекта</td></tr>
+    <tr><td><code>GET /api/projects/{ws}/gitlab/blob?commit=&amp;path=</code></td><td>Текст файла на коммите из зеркала (<code>git cat-file</code>)</td></tr>
+    <tr><td><code>GET /api/admin/pg/tables</code></td><td>Белый список таблиц базы Zelk</td></tr>
+    <tr><td><code>GET /api/admin/pg/tables/{name}</code></td><td>Страница строк таблицы; скрытые колонки не отдаются</td></tr>
+    <tr><td><code>POST /api/admin/pg/apply</code></td><td>Типизированная операция со служебными таблицами, подтверждение и аудит</td></tr>
+  </table>
+</section>
+
+<!-- ============================================================ -->
+<section id="security">
+  <h2>Границы доверия и безопасность</h2>
+  <div class="diagram"><pre class="mermaid">
+flowchart LR
+  subgraph row[" "]
+    direction LR
+    subgraph z1["Зона 1 — машина разработчика"]
+      direction TB
+      agent(["Агент"]) --> ide["IDE"] --> br["Мост"]
+      br --> tok[(".mcpgraph/token")]
+      ui["Desktop"]
+      gl["GitLab"]
+    end
+    subgraph z2["Зона 2 — сервер Zelk"]
+      direction TB
+      g1["Проверка MCP<br/>личный Bearer, scope graph:read,<br/>пользователь активен, право на проект"] --> mcp["MCP"]
+      mcp --> sb["Песочница code<br/>без БД и окружения"]
+      g2["Проверка панели<br/>Host / Origin, TLS, сессия входа,<br/>роль admin или право на проект"] --> pan["Панель"]
+      g3["Проверка webhook<br/>X-Gitlab-Token"] --> pan
+    end
+    subgraph z3["Зона 3 — СУБД"]
+      direction TB
+      r1["graph_reader<br/>чтение + workspace"] --> db[("PostgreSQL")]
+      r2["graph_writer"] --> db
+    end
+  end
+  br -- "HTTP / HTTPS" --> g1
+  ui -- "HTTP / HTTPS" --> g2
+  gl -- "webhook" --> g3
+  mcp --> r1
+  pan --> r2
+
+  classDef agent fill:#6b2fa3,stroke:#45196e,color:#fff
+  classDef client fill:#6b6b6b,stroke:#444,color:#fff
+  classDef gate fill:#8a5a12,stroke:#d9a23a,color:#fff
+  classDef server fill:#438dd5,stroke:#2e6295,color:#fff
+  classDef store fill:#2f7d4f,stroke:#1d5233,color:#fff
+  class agent agent
+  class ide,br,ui,gl client
+  class g1,g2,g3,r1,r2 gate
+  class mcp,pan,sb server
+  class tok,db store
+  style row fill:#ffffff,stroke:#ffffff,color:#ffffff
+  style z1 fill:#f4f7fb,stroke:#5b6b7c,color:#1b2430
+  style z2 fill:#fff8e8,stroke:#8a6a1f,color:#1b2430
+  style z3 fill:#eef7f1,stroke:#2f7d4f,color:#1b2430
+  </pre></div>
+  <div class="grid">
+    <div class="card">
+      <h3>Что защищает</h3>
+      <ul>
+        <li>Токен хранится в БД как хеш; один токен = один проект и один пользователь, scope <code>graph:read</code>. Токен перестаёт работать, если владельца выключили или забрали право на проект.</li>
+        <li>Пароли пользователей — Argon2; сессии хранятся хешем, живут 12 часов; 5 неудачных попыток входа за 15 минут блокируют вход по паре логин и адрес.</li>
+        <li>Пока администратора нет, панель отвечает только на <code>/api/auth/status</code>. Первый администратор создаётся установщиком или <code>Zelk-service create-admin</code> на машине сервера.</li>
+        <li><code>Zelk-settings</code> не имеет доступа к файлам и Docker; секреты настроек сервер не возвращает. Доступ к машине — только <code>Zelk-service</code>, его защищают права ОС.</li>
+        <li><code>.env</code>, <code>config.toml</code> и <code>Zelk-пароли.txt</code> перед перезаписью копируются в <code>*.bak</code> с правами только владельцу.</li>
+        <li>Изоляция проектов на уровне SQL: <code>app.workspace_uid</code> + членство роли + только опубликованная версия.</li>
+        <li>MCP работает ролью только для чтения; агенту не выдаётся произвольный SQL.</li>
+        <li>При внешнем адресе панель требует TLS; локально проверяет Host и Origin точным именем хоста (защита от DNS rebinding).</li>
+        <li><code>code</code> — отдельный процесс без окружения и доступа к БД, лимиты времени, памяти, вызовов.</li>
+        <li><code>source</code> и <code>search_text</code> проверяют путь внутри корня и исключают имена секретов; мост повторяет ту же проверку на рабочей копии.</li>
+        <li>Webhook GitLab проверяет свой секрет; токен репозитория хранится только в <code>data/secrets</code>.</li>
+        <li><code>/diff</code> сверяет, что обе версии принадлежат указанному проекту.</li>
+        <li>Корень открываемого каталога на сервере ограничивается <code>server.allowed_roots</code>.</li>
+        <li><code>mcp_symbol_descendants</code> и <code>zelk_dossier_summary</code> читают только версию текущего проекта и базу её слоя (миграция <code>0018</code>).</li>
+        <li>Токен проекта пишется только после правила исключения из Git; ошибка записи останавливает сохранение токена.</li>
+        <li><code>DirectorySource::walk</code> пропускает симлинки и точки соединения, индексатор не уходит по ним за корень.</li>
+        <li>Сессия входа в окне Desktop хранится в системном хранилище учётных данных; в <code>localStorage</code> остаются адрес, тема и проект.</li>
+        <li>Команды <code>panel_token_get</code> и <code>panel_token_set</code> (хранят сессию входа) разрешены окну через <code>allow-panel-token</code> в <code>permissions/zelk.toml</code> и <code>capabilities/default.json</code>.</li>
+        <li>Клиентский вход для агента один — мост <code>--bridge</code>; отдельного локального HTTP-прокси нет.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="deploy">
+  <h2>Развёртывание</h2>
+  <div class="diagram"><pre class="mermaid">
+flowchart TB
+  subgraph pc["Windows-машина: режим «чувствительная база», всё локально"]
+    direction LR
+    subgraph inst["Каталог установки"]
+      e1["Zelk_mcp-server.exe<br/>:8765 панель, :9020 MCP"]
+      e2["Zelk_mcp.exe CLI"]
+      e3["Zelk-settings.exe<br/>HTTP-клиент администратора"]
+      e4["Zelk_mcp-setup.exe"]
+      e5["Zelk-service.exe<br/>консоль обслуживания"]
+      c1[("config.toml, .env,<br/>docker-compose.yml,<br/>schema.sql, blobs/,<br/>data/gitlab, data/secrets")]
+    end
+    subgraph dk["Docker Desktop"]
+      pgc[("code-graph-postgres<br/>postgres:16–19-alpine, по умолчанию 18.6<br/>127.0.0.1:5433 → 5432<br/>том code-graph_code_graph_pgdata")]
+    end
+    desk["zelk-desktop.exe<br/>окно + --bridge"]
+    ide["Cursor / Codex / Claude"]
+    tools[("%LOCALAPPDATA%/Zelk_mcp/tools<br/>SCIP-индексаторы, bsl-ls.jar")]
+    proj[("Каталог проекта")]
+  end
+  e1 --> pgc
+  e1 --> tools
+  e1 --> proj
+  desk --> e1
+  ide --> desk
+  e3 -- "HTTP /api/admin/*" --> e1
+  e5 -- "запуск, остановка" --> e1
+  e5 -- "docker compose, docker exec" --> pgc
+
+  classDef bin fill:#438dd5,stroke:#2e6295,color:#fff
+  classDef store fill:#2f7d4f,stroke:#1d5233,color:#fff
+  classDef ext fill:#6b6b6b,stroke:#444,color:#fff
+  class e1,e2,e3,e4,e5,desk bin
+  class c1,pgc,proj store
+  class ide,tools ext
+  style pc fill:#f4f7fb,stroke:#5b6b7c,color:#1b2430
+  style inst fill:#eef3f8,stroke:#5b6b7c,color:#1b2430
+  style dk fill:#eef7f1,stroke:#2f7d4f,color:#1b2430
+  </pre></div>
+  <div class="card">
+    <p><b>Режимы БД</b> (<code>database.deployment_mode</code>): <code>docker</code> — контейнер <code>code-graph-postgres</code> на <code>127.0.0.1:5433</code>, образ из <code>database.docker.image_tag</code> (мастер предлагает 16–19, по умолчанию <code>18.6-alpine</code>; смена основной версии — <code>Zelk-service upgrade-db</code>); <code>native</code> — установленный PostgreSQL 15+ на <code>127.0.0.1:5432</code>. Вне loopback подключение к БД требует TLS с указанным корневым сертификатом.</p>
+    <p><b>Общий сервер</b> (цель архитектуры): тот же <code>Zelk_mcp-server.exe</code> с внешним <code>bind_address</code>, TLS и личными входами; клиенты ставят только <code>zelk-desktop</code> с <code>client.json</code>, указывающим адрес сервера, и входят своим логином.</p>
+    <p><b>Обслуживание.</b> <code>Zelk-service start | stop | restart</code> — сервер вместе с базой; <code>db-start | db-stop</code> — только база (<code>db-stop</code> сначала останавливает сервер); <code>status</code> — состояние контейнера и портов. Автозапуск — ярлык <code>Zelk_mcp-setup.exe --start</code> в папке автозагрузки, если выбран в мастере.</p>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section id="crates">
+  <h2>Карта крейтов и зависимостей</h2>
+  <p class="muted">Стрелка идёт от крейта к тому, от чего он зависит. У каждой программы своя схема. Состав взят из <code>Cargo.toml</code>.</p>
+  <div class="legend">
+    <span><i class="sw" style="background:#438dd5"></i>программа</span>
+    <span><i class="sw" style="background:#85bbf0"></i>библиотека конвейера</span>
+    <span><i class="sw" style="background:#2f7d4f"></i>общая основа</span>
+    <span><i class="sw" style="background:#6b2fa3"></i>проверка</span>
+  </div>
+
+  <h3>Сервер <code>Zelk_mcp-server</code></h3>
+  <div class="diagram compact"><pre class="mermaid">
+flowchart TB
+  panel["zelk-panel<br/>bin Zelk_mcp-server"]
+  mcp["mcp-server"]
+  gi["graph-indexer"]
+  db["graph-db"]
+  zs["zelk-server"]
+  cfg["graph-config"]
+  i18n["i18n"]
+  ls["local-search"]
+  tm["tool-manager"]
+  hbk["hbk-platform"]
+  panel --> mcp
+  panel --> gi
+  panel --> db
+  panel --> zs
+  panel --> cfg
+  panel --> i18n
+  panel --> ls
+  panel --> tm
+  panel --> hbk
+  db --> cfg
+  classDef bin fill:#438dd5,stroke:#2e6295,color:#fff
+  classDef lib fill:#85bbf0,stroke:#5d8ab4,color:#000
+  classDef base fill:#2f7d4f,stroke:#1d5233,color:#fff
+  class panel,mcp,gi bin
+  class zs,tm,hbk lib
+  class db,cfg,i18n,ls base
+  </pre></div>
+
+  <h3>Индексатор <code>Zelk_mcp</code></h3>
+  <div class="diagram compact"><pre class="mermaid">
+flowchart TB
+  gi["graph-indexer<br/>bin Zelk_mcp"]
+  mcp["mcp-server"]
+  ex["extractors"]
+  db["graph-db"]
+  zs["zelk-server"]
+  cfg["graph-config"]
+  i18n["i18n"]
+  ls["local-search"]
+  tm["tool-manager"]
+  hbk["hbk-platform"]
+  scip["semantic-scip"]
+  gi --> mcp
+  gi --> ex
+  gi --> db
+  gi --> zs
+  gi --> cfg
+  gi --> i18n
+  gi --> tm
+  gi --> hbk
+  gi --> scip
+  ex --> ls
+  db --> cfg
+  classDef bin fill:#438dd5,stroke:#2e6295,color:#fff
+  classDef lib fill:#85bbf0,stroke:#5d8ab4,color:#000
+  classDef base fill:#2f7d4f,stroke:#1d5233,color:#fff
+  class gi,mcp bin
+  class ex,zs,tm,hbk,scip lib
+  class db,cfg,i18n,ls base
+  </pre></div>
+
+  <h3>MCP <code>mcp-server</code></h3>
+  <div class="diagram compact"><pre class="mermaid">
+flowchart TB
+  mcp["mcp-server<br/>библиотека MCP"]
+  ex["extractors"]
+  db["graph-db"]
+  zs["zelk-server"]
+  cfg["graph-config"]
+  i18n["i18n"]
+  ls["local-search"]
+  mcp --> ex
+  mcp --> db
+  mcp --> zs
+  mcp --> cfg
+  mcp --> i18n
+  mcp --> ls
+  ex --> ls
+  db --> cfg
+  classDef bin fill:#438dd5,stroke:#2e6295,color:#fff
+  classDef lib fill:#85bbf0,stroke:#5d8ab4,color:#000
+  classDef base fill:#2f7d4f,stroke:#1d5233,color:#fff
+  class mcp bin
+  class ex,zs lib
+  class db,cfg,i18n,ls base
+  </pre></div>
+
+  <h3>Настройки и установщик</h3>
+  <div class="diagram compact"><pre class="mermaid">
+flowchart TB
+  settings["zelk-settings<br/>bin Zelk-settings<br/>eframe, reqwest"]
+  service["zelk-service<br/>bin Zelk-service"]
+  setup["setup<br/>bin Zelk_mcp-setup"]
+  db["graph-db"]
+  cfg["graph-config"]
+  i18n["i18n"]
+  service --> setup
+  service --> i18n
+  setup --> db
+  setup --> cfg
+  setup --> i18n
+  db --> cfg
+  classDef bin fill:#438dd5,stroke:#2e6295,color:#fff
+  classDef base fill:#2f7d4f,stroke:#1d5233,color:#fff
+  class settings,service,setup bin
+  class db,cfg,i18n base
+  </pre></div>
+
+  <h3>Desktop</h3>
+  <div class="diagram compact"><pre class="mermaid">
+flowchart TB
+  desk["zelk-desktop<br/>окно и --bridge"]
+  i18n["i18n"]
+  ls["local-search"]
+  desk --> i18n
+  desk --> ls
+  classDef bin fill:#438dd5,stroke:#2e6295,color:#fff
+  classDef base fill:#2f7d4f,stroke:#1d5233,color:#fff
+  class desk bin
+  class i18n,ls base
+  </pre></div>
+
+  <h3>Проверки качества</h3>
+  <div class="diagram compact"><pre class="mermaid">
+flowchart LR
+  gb["graph-bench"]
+  tb["task-bench"]
+  ex["extractors"]
+  ls["local-search"]
+  gb --> ex --> ls
+  classDef bench fill:#6b2fa3,stroke:#45196e,color:#fff
+  classDef lib fill:#85bbf0,stroke:#5d8ab4,color:#000
+  classDef base fill:#2f7d4f,stroke:#1d5233,color:#fff
+  class gb,tb bench
+  class ex lib
+  class ls base
+  </pre></div>
+
+  <table>
+    <tr><th>Крейт</th><th>Роль</th></tr>
+    <tr><td><code>graph-config</code></td><td>Чтение и проверка <code>config.toml</code>: БД docker/native, сервер (включая <code>allowed_roots</code> и секрет webhook GitLab), MCP-бюджеты, инкремент, семантика, команда, хранение</td></tr>
+    <tr><td><code>graph-db</code></td><td>Весь SQL: пулы writer/reader, bootstrap, миграции 0002–0020, запись и публикация, чтение для MCP и UI, интерфейс администратора <code>admin.rs</code>, пользователи, сессии, права и токены <code>users.rs</code></td></tr>
+    <tr><td><code>extractors</code></td><td>Модель графа и адаптеры языков: 1С (XML, EDT, BSL, запросы), Python, Go, Rust, C#, Java, feature; семантическое связывание; <code>tokens.rs</code> декодирует исходники через <code>local-search</code></td></tr>
+    <tr><td><code>local-search</code></td><td>Буквальный поиск по рабочей копии и <code>decode_source</code> (UTF-8 / UTF-16 / Windows-1251). Общий код сервера MCP, моста Desktop и панели GitLab</td></tr>
+    <tr><td><code>semantic-scip</code></td><td>Минимальный разбор protobuf SCIP</td></tr>
+    <tr><td><code>hbk-platform</code></td><td>Поиск установленной платформы 1С и чтение справки <code>.hbk</code></td></tr>
+    <tr><td><code>tool-manager</code></td><td>Поиск, проверка и запуск SCIP-индексаторов и Python</td></tr>
+    <tr><td><code>graph-indexer</code></td><td>Конвейер индексации, источник GitLab (зеркало и <code>tree</code>) и CLI <code>Zelk_mcp</code></td></tr>
+    <tr><td><code>mcp-server</code></td><td>HTTP MCP, инструменты, песочница <code>code</code>, BSL-LSP, локальный прокси, запись настроек IDE</td></tr>
+    <tr><td><code>zelk-panel</code></td><td>Серверный exe: страница проверки, JSON API, webhook GitLab, интерфейс PostgreSQL, запуск MCP-листенера</td></tr>
+    <tr><td><code>zelk-server</code></td><td>Правила доступа и модели: authorize, jail, DirectorySource, GitLab (зеркало, секреты, чтение по коммиту), слои, досье (часть используется только в тестах)</td></tr>
+    <tr><td><code>setup</code></td><td>Применение мастера установки, слияние с прежними настройками, проверка тома, операции запуска, остановки, сброса паролей и смены версии PostgreSQL</td></tr>
+    <tr><td><code>zelk-settings</code></td><td>Окно администратора: HTTP-клиент панели, без зависимостей от <code>setup</code> и <code>graph-db</code></td></tr>
+    <tr><td><code>zelk-service</code></td><td>Консольная утилита машины сервера поверх <code>setup::ops</code></td></tr>
+    <tr><td><code>i18n</code></td><td>Fluent-локализация ru / en, 889 ключей, правила агента для IDE</td></tr>
+    <tr><td><code>graph-bench</code>, <code>task-bench</code></td><td>Precision/recall связей на размеченных фикстурах; оценка журналов агентских задач</td></tr>
+  </table>
+</section>
+
+<!-- ============================================================ -->
+<section id="gaps">
+  <h2>Фактическая реализация и целевая архитектура</h2>
+  <p class="muted">Сверка <code>zelk-2.0-architecture.md</code> с текущими исходниками (21 декабря 2026).</p>
+  <table>
+    <tr><th>Целевая архитектура</th><th>Сейчас в коде</th><th>Статус</th></tr>
+    <tr><td>Клиент-сервер, граф только на сервере</td><td>Один серверный exe с панелью и MCP; Desktop работает через HTTP</td><td><span class="tag t-ok">есть</span></td></tr>
+    <tr><td>Desktop Tauri 2 + React на TypeScript</td><td>Tauri 2 + React на TypeScript (<code>App.tsx</code>, контракты в <code>contracts.ts</code>, проверка <code>npm run typecheck</code>); типизация нестрогая, состояние остаётся в одном файле</td><td><span class="tag t-ok">есть</span></td></tr>
+    <tr><td>Локальная служба клиента: <code>source</code>/<code>search_text</code> с диска, отправка правок по хешам, временный слой</td><td>Мост <code>--bridge</code> подставляет токен и <code>x-project-id</code>, работает по http и https и дочитывает <code>source</code> с диска (<code>local_read.rs</code>, свежесть по SHA-256). <code>search_text</code> тоже выполняется локально: сервер отдаёт условия, мост ищет по диску и сам страницами отдаёт курсоры <code>local:…</code> (общий крейт <code>local-search</code>, <code>local_find.rs</code>). Обмена хешами и временного слоя нет</td><td><span class="tag t-warn">частично</span></td></tr>
+    <tr><td>GitLab-источник: webhook, чтение по <code>коммит:путь</code></td><td>Панель принимает push-webhook (<code>POST /api/webhooks/gitlab/{ws}</code>, секрет <code>server.gitlab_webhook_secret_hash</code>, идемпотентность по <code>X-Gitlab-Event-UUID</code>) и записывает вершину ветки; для ветки проекта в фоне подтягивает коммит в зеркало, приводит рабочий каталог к нему и запускает индексацию (<code>gitlab_build</code>). Подключение: <code>POST /api/gitlab/projects</code>; файл на коммите: <code>GET /api/projects/{ws}/gitlab/blob</code> (<code>git cat-file</code>). Токен только в файловом хранилище, в git передаётся через окружение. Проверено локальным origin на живой базе; с настоящим GitLab по сети не проверялось</td><td><span class="tag t-ok">есть</span></td></tr>
+    <tr><td>Слои по ветке и коммиту</td><td>Overlay-слои developer над baseline, выбор базы по merge-base</td><td><span class="tag t-warn">частично</span></td></tr>
+    <tr><td>Переиспользование рёбер через <code>version_group_refs</code></td><td>Слои (overlay) пишут ссылку на каждую неизменённую группу базы и проверяют целостность перед COMMIT (<code>attach_unchanged_groups</code>, <code>check_group_refs</code>). Строки <code>edges</code> полных версий не делятся (рёбра привязаны к <code>symbols.id</code> своей версии); при большом числе изменений остаётся копирование</td><td><span class="tag t-warn">частично</span></td></tr>
+    <tr><td>PostgreSQL в интерфейсе</td><td>Типизированный API <code>/api/admin/pg/*</code> (белый список таблиц, скрытые колонки, подтверждение, аудит в одной транзакции, миграции 0016–0017) и экран <code>DatabasePanel.tsx</code>; произвольного SQL нет</td><td><span class="tag t-ok">есть</span></td></tr>
+    <tr><td>Весь SQL в graph-db</td><td>Соблюдается, есть тест-страж</td><td><span class="tag t-ok">есть</span></td></tr>
+    <tr><td>Связи тест ↔ код (Vanessa)</td><td>Адаптер <code>feature.rs</code>, миграция <code>0012_vanessa.sql</code></td><td><span class="tag t-ok">есть</span></td></tr>
+    <tr><td>Статусы качества по языкам</td><td><code>/quality</code>, статусы CU complete / partial / unavailable</td><td><span class="tag t-ok">есть</span></td></tr>
+    <tr><td>Ревью кода удалено</td><td>Миграции <code>0014_drop_review.sql</code> и <code>0016_legacy_cleanup.sql</code> (назначение версии <code>review_snapshot</code> и типы заданий review убраны из ограничений, если таких данных нет); обращение к <code>symbol_matches</code> удалено; ключ <code>review_sessions_days</code> читается только ради старых <code>config.toml</code></td><td><span class="tag t-ok">есть</span></td></tr>
+    <tr><td>Личные входы и роли</td><td>Миграции <code>0019</code>–<code>0020</code>, <code>accounts.rs</code>, <code>graph-db/users.rs</code>: логин и пароль, сессии, роль администратора сервера, права на проекты, личные MCP-токены, режим <code>needs_admin</code>. ADR 0005</td><td><span class="tag t-ok">есть</span></td></tr>
+    <tr><td>Окно настроек без доступа к машине</td><td><code>Zelk-settings</code> — HTTP-клиент <code>/api/admin/*</code>; запуск, база и первый администратор — <code>Zelk-service</code></td><td><span class="tag t-ok">есть</span></td></tr>
+    <tr><td>Переустановка без потери пароля базы</td><td>Слияние <code>.env</code> и <code>config.toml</code>, копии <code>*.bak</code>, проверка тома с подъёмом контейнера, сброс через <code>docker exec</code>, стирание тома</td><td><span class="tag t-ok">есть</span></td></tr>
+    <tr><td>Смена основной версии PostgreSQL</td><td><code>Zelk-service upgrade-db --to</code>: копия <code>pg_dump</code>, новый том, восстановление, откат при ошибке. Выбор версии 16–19 в мастере. Перенос данных между основными версиями на живой базе ещё не прогонялся</td><td><span class="tag t-warn">частично</span></td></tr>
+    <tr><td>Выбор проекта в окне настроек</td><td>В формах «Право на проект» и «Токен MCP» идентификатор проекта вводится вручную; в Desktop он не показывается</td><td><span class="tag t-warn">частично</span></td></tr>
+  </table>
+  <div class="note">Проверено по потребителям: <code>server.access_mode</code> и <code>database.tenancy</code> читают сервер и установщик, поэтому остаются. Общий пароль панели (<code>server.panel_password_hash</code>) и ключ <code>server.panel_login</code> больше не дают входа: они читаются только ради старых <code>config.toml</code>, вход идёт по личным логинам. <code>Zelk_mcp connect</code> берёт порт и схему из конфигурации (<code>graph_config::service_url</code>). Решения по шести пунктам редизайна: <code>docs/decisions/0004-redesign-single-live.md</code>. По ADR 0004 миграции 0002–0017 и тесты <code>graph-db</code>, <code>mcp-server</code>, <code>graph-indexer</code> прогонялись на живой PostgreSQL 18; пункты single-live (клиентская загрузка NDJSON, отказ от версий, RLS) в коде ещё не сделаны.</div>
+</section>
+
+</main>
+
+<footer>
+  Источники: исходники workspace (17 крейтов и <code>apps/desktop</code>), <code>schema.sql</code>, <code>migrations/0002–0020</code>, <code>docs/decisions/0001–0005</code>, <code>installer/zelk.iss</code>, <code>crates/zelk-service</code>, <code>config.example.toml</code>, <code>docker-compose.yml</code>, <code>crates/mcp-server/src/tools.rs</code>, <code>crates/zelk-panel/src/main.rs</code>. Диаграммы рендерятся библиотекой Mermaid (нужен доступ к CDN jsdelivr при первом открытии).
+</footer>
+
+<script type="module">
+  import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: "default",
+    securityLevel: "loose",
+    themeVariables: {
+      darkMode: false,
+      background: "#ffffff",
+      primaryTextColor: "#1b2430",
+      secondaryTextColor: "#1b2430",
+      tertiaryTextColor: "#1b2430",
+      textColor: "#1b2430",
+      lineColor: "#334155",
+      edgeLabelBackground: "#ffffff",
+      actorTextColor: "#1b2430",
+      signalTextColor: "#1b2430",
+      labelTextColor: "#1b2430",
+      loopTextColor: "#1b2430",
+      noteTextColor: "#1b2430"
+    },
+    flowchart: { htmlLabels: true, curve: "basis", useMaxWidth: false },
+    sequence: { useMaxWidth: false, showSequenceNumbers: true }
+  });
+
+  function svgSize(svg) {
+    const box = svg.viewBox && svg.viewBox.baseVal;
+    const width = (box && box.width) || Number(svg.getAttribute("width")) || svg.getBoundingClientRect().width;
+    const height = (box && box.height) || Number(svg.getAttribute("height")) || svg.getBoundingClientRect().height;
+    return { width, height };
+  }
+
+  function setupViewer(diagram) {
+    const svg = diagram.querySelector("svg");
+    if (!svg || diagram.dataset.ready) return;
+    diagram.dataset.ready = "1";
+    const stage = document.createElement("div");
+    stage.className = "diagram-stage";
+    svg.replaceWith(stage);
+    stage.appendChild(svg);
+    const size = svgSize(svg);
+    svg.setAttribute("width", size.width);
+    svg.setAttribute("height", size.height);
+    svg.style.width = size.width + "px";
+    svg.style.height = size.height + "px";
+
+    const tools = document.createElement("div");
+    tools.className = "diagram-tools";
+    tools.innerHTML = '<button type="button" data-act="out" title="Уменьшить">−</button><button type="button" data-act="fit" title="Вписать">Вписать</button><button type="button" data-act="in" title="Увеличить">+</button><button type="button" data-act="full" title="На весь экран">Экран</button>';
+    const hint = document.createElement("div");
+    hint.className = "diagram-hint";
+    hint.textContent = "Колесо — масштаб, перетаскивание — сдвиг";
+    diagram.append(tools, hint);
+
+    const view = { scale: 1, x: 0, y: 0 };
+    const apply = () => { stage.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`; };
+    const fit = () => {
+      const pad = 36;
+      const sx = (diagram.clientWidth - pad * 2) / size.width;
+      const sy = (diagram.clientHeight - pad * 2) / size.height;
+      view.scale = Math.max(0.08, Math.min(sx, sy, 1));
+      view.x = (diagram.clientWidth - size.width * view.scale) / 2;
+      view.y = (diagram.clientHeight - size.height * view.scale) / 2;
+      apply();
+    };
+    const zoomAt = (factor, cx, cy) => {
+      const next = Math.min(4, Math.max(0.08, view.scale * factor));
+      const k = next / view.scale;
+      view.x = cx - (cx - view.x) * k;
+      view.y = cy - (cy - view.y) * k;
+      view.scale = next;
+      apply();
+    };
+
+    tools.addEventListener("click", (event) => {
+      const act = event.target.closest("button")?.dataset.act;
+      if (!act) return;
+      if (act === "in") zoomAt(1.2, diagram.clientWidth / 2, diagram.clientHeight / 2);
+      if (act === "out") zoomAt(1 / 1.2, diagram.clientWidth / 2, diagram.clientHeight / 2);
+      if (act === "fit") fit();
+      if (act === "full") {
+        diagram.classList.toggle("is-full");
+        event.target.closest("button").textContent = diagram.classList.contains("is-full") ? "Свернуть" : "Экран";
+        requestAnimationFrame(fit);
+      }
+    });
+    tools.addEventListener("mousedown", (event) => event.stopPropagation());
+
+    diagram.addEventListener("wheel", (event) => {
+      event.preventDefault();
+      const rect = diagram.getBoundingClientRect();
+      zoomAt(event.deltaY < 0 ? 1.12 : 1 / 1.12, event.clientX - rect.left, event.clientY - rect.top);
+    }, { passive: false });
+
+    let drag = null;
+    diagram.addEventListener("mousedown", (event) => {
+      if (event.button !== 0) return;
+      drag = { x: event.clientX - view.x, y: event.clientY - view.y };
+      diagram.classList.add("dragging");
+    });
+    window.addEventListener("mousemove", (event) => {
+      if (!drag) return;
+      view.x = event.clientX - drag.x;
+      view.y = event.clientY - drag.y;
+      apply();
+    });
+    window.addEventListener("mouseup", () => {
+      drag = null;
+      diagram.classList.remove("dragging");
+    });
+    diagram.addEventListener("dblclick", fit);
+    fit();
+    diagram._fit = fit;
+  }
+
+  await mermaid.run({ querySelector: ".mermaid" });
+  document.querySelectorAll(".diagram").forEach(setupViewer);
+  window.addEventListener("resize", () => document.querySelectorAll(".diagram").forEach((diagram) => diagram._fit && diagram._fit()));
+  window.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    document.querySelectorAll(".diagram.is-full").forEach((diagram) => {
+      diagram.classList.remove("is-full");
+      const btn = diagram.querySelector('[data-act="full"]');
+      if (btn) btn.textContent = "Экран";
+      diagram._fit && diagram._fit();
+    });
+  });
+</script>
+</body>
+</html>

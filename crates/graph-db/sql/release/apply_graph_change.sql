@@ -1,0 +1,1 @@
+SELECT zelk_apply_graph_change($1, $2)

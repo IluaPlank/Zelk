@@ -1,0 +1,19 @@
+Zelk
+Copyright (c) 2026 Ilya Plank <hubzelk@gmail.com>
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, version 3 of the License only.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public License
+in the LICENSE file for more details.
+
+Commercial license: a license without the AGPL-3.0 obligations (for example,
+for closed-source products or SaaS without publishing changes) is available
+from the copyright holder. Contact: hubzelk@gmail.com
+
+Third-party components are distributed under their own licenses. The list of
+Rust dependencies is in Cargo.lock, the list of frontend dependencies is in
+apps/desktop/package-lock.json.

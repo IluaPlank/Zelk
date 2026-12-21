@@ -1,0 +1,1 @@
+SELECT zelk_admin_apply($1, $2, $3)

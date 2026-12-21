@@ -1,0 +1,1 @@
+DELETE FROM platform_symbols WHERE platform_family = '1c' AND platform_version = $1

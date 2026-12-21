@@ -1,0 +1,1 @@
+SELECT zelk_grant_allows($1, $2, $3)

@@ -1,0 +1,1 @@
+SELECT zelk_source_after_brief($1)::float8

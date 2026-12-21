@@ -1,0 +1,81 @@
+[database]
+# Режим работы: "docker" (контейнер) или "native" (обычная установка PostgreSQL 15+)
+deployment_mode = "docker"
+# "single" — один пользователь; "team" — общая база команды
+tenancy = "single"
+
+[database.docker]
+host = "localhost"
+port = 5433
+db_name = "code_graph"
+indexer_user = "graph_writer"
+indexer_password = ""
+mcp_readonly_user = "graph_reader"
+mcp_readonly_password = ""
+ssl_root_cert = ""
+image_tag = "18.6-alpine"
+
+[database.native]
+host = "127.0.0.1"
+port = 5432
+db_name = "code_graph"
+indexer_user = "graph_writer"
+indexer_password = ""
+mcp_readonly_user = "graph_reader"
+mcp_readonly_password = ""
+ssl_root_cert = ""
+
+[server]
+access_mode = "local_trusted"
+bind_address = "127.0.0.1"
+port = 8765
+panel_password_hash = ""
+tls_cert = ""
+tls_key = ""
+# Язык панели, MCP и установщика: "ru" или "en".
+# Пустое или отсутствующее значение — язык интерфейса системы.
+# language = "ru"
+
+[mcp]
+text_format = "toon"
+max_query_timeout_sec = 60
+port = 9020
+max_heavy_per_project = 2
+call_log = "off"
+
+[mcp.budgets]
+status_ms = 2000
+search_ms = 5000
+call_graph_level_ms = 10000
+call_graph_total_ms = 20000
+impact_level_ms = 10000
+impact_total_ms = 30000
+audit_ms = 30000
+page_size = 20
+full_page_size = 200
+audit_page = 50
+impact_nodes = 500
+call_graph_nodes = 200
+
+[incremental]
+full_rebuild_threshold = 0.30
+shadow_full_every = 20
+
+[semantic]
+tools_dir = "%LOCALAPPDATA%/Zelk_mcp/tools"
+timeout_sec = 900
+fast_publish = "auto"
+fast_publish_after_sec = 5
+
+[team]
+# Короткое имя общего репозитория. Используется только для базы и слоёв разработчиков.
+repository = "default"
+baseline_branch = "main"
+max_overlay_share = 0.30
+max_parallel_full_builds = 2
+max_parallel_overlay_builds = 8
+developer_keep = 5
+baseline_keep = 5
+
+[retention]
+keep_last_versions = 10

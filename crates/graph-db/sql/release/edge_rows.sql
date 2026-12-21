@@ -1,0 +1,1 @@
+SELECT zelk_edge_rows($1)

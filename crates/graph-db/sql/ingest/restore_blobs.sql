@@ -1,0 +1,1 @@
+SELECT id FROM content_blobs WHERE id = ANY($1)

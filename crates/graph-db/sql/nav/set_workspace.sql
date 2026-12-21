@@ -1,0 +1,1 @@
+SELECT set_config('app.workspace_uid', $1, true)

@@ -1,0 +1,1 @@
+SELECT zelk_put_layer_path($1, $2, $3, $4, $5, $6)

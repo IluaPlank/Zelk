@@ -1,0 +1,1 @@
+SELECT count(*)::bigint FROM tmp_affected_keys

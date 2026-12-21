@@ -1,0 +1,1 @@
+DELETE FROM graph_versions WHERE id = $1

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Zelk</title>
+  <script>
+    (function () {
+      var choice = "auto";
+      try {
+        var saved = JSON.parse(localStorage.getItem("zelk-settings") || "{}");
+        if (saved.theme === "light" || saved.theme === "dark" || saved.theme === "auto") choice = saved.theme;
+      } catch (e) {}
+      var hour = new Date().getHours();
+      var theme = choice === "light" || choice === "dark" ? choice : (hour >= 7 && hour < 20 ? "light" : "dark");
+      document.documentElement.dataset.theme = theme;
+    })();
+  </script>
+  <style>
+    html { background: #f4f7f8; }
+    html[data-theme="dark"] { background: #0e2a4a; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module" src="/src/main.tsx"></script>
+</body>
+</html>

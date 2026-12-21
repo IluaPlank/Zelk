@@ -1,0 +1,1 @@
+SELECT version_number FROM graph_versions WHERE id = $1
