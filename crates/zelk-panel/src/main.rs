@@ -640,7 +640,12 @@ struct ToolsBody {
     interpreter: String,
 }
 
-async fn save_project_tools(State(app): State<Arc<App>>, Path(ws): Path<Uuid>, Json(body): Json<ToolsBody>) -> Response {
+async fn save_project_tools(
+    State(app): State<Arc<App>>,
+    Path(ws): Path<Uuid>,
+    axum::extract::Extension(user): axum::extract::Extension<accounts::SessionUser>,
+    Json(body): Json<ToolsBody>,
+) -> Response {
     let Some(db) = app.db.clone() else {
         return Json(json!({"error": app.db_error})).into_response();
     };
@@ -653,7 +658,9 @@ async fn save_project_tools(State(app): State<Arc<App>>, Path(ws): Path<Uuid>, J
             return Json(json!({"error": "Выберите интерпретатор Python."})).into_response();
         }
         let path = interpreter.clone();
-        match tokio::task::spawn_blocking(move || tool_manager::resolve_python(Some(&path))).await {
+        // Произвольный путь запускается на сервере от имени службы: это решение администратора.
+        let checked = move || if user.is_admin { tool_manager::resolve_python(Some(&path)) } else { tool_manager::listed_python(&path) };
+        match tokio::task::spawn_blocking(checked).await {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => return Json(json!({"error": err})).into_response(),
             Err(err) => return Json(json!({"error": err.to_string()})).into_response(),
