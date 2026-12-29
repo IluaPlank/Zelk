@@ -1116,17 +1116,23 @@ async fn run_ingest(app: Arc<App>, db: Arc<Database>, ws: Uuid, root: String, na
     };
     opts.root = std::path::PathBuf::from(root);
     opts.display_name = Some(name);
-    match graph_indexer::pipeline::ingest(&db, &opts, progress).await {
-        Ok(_) => {
-            app.jobs.lock().unwrap().insert(ws, Job { phase: "ready".into(), message: "каталог переиндексирован".into(), error: String::new(), done: 1, total: 1 });
-            true
+    let outcome = graph_indexer::pipeline::ingest(&db, &opts, progress).await;
+    let job = ingest_job(&outcome);
+    let built = job.phase == "ready";
+    app.jobs.lock().unwrap().insert(ws, job);
+    built
+}
+
+/// Версия, не прошедшая проверку инвариантов, сохранена как failed: это не успешная сборка.
+fn ingest_job(outcome: &anyhow::Result<graph_indexer::pipeline::IngestReport>) -> Job {
+    let error = match outcome {
+        Ok(report) if report.published => {
+            return Job { phase: "ready".into(), message: "каталог переиндексирован".into(), error: String::new(), done: 1, total: 1 };
         }
-        Err(err) => {
-            let error = format!("{err:#}");
-            app.jobs.lock().unwrap().insert(ws, Job { phase: "failed".into(), message: error.clone(), error, done: 0, total: 0 });
-            false
-        }
-    }
+        Ok(report) => format!("версия {} не опубликована, нарушены инварианты: {}", report.version_number, report.violations),
+        Err(err) => format!("{err:#}"),
+    };
+    Job { phase: "failed".into(), message: error.clone(), error, done: 0, total: 0 }
 }
 
 fn job_failed(app: &App, ws: Uuid, error: String) {
@@ -1504,6 +1510,23 @@ mod tests {
         assert_eq!(config["trust_build"], json!(false));
         assert_eq!(config["semantic"]["python"], "D:\\venv\\python.exe");
         assert_eq!(config["semantic"]["use"]["python"], json!(true));
+    }
+
+    #[test]
+    fn unpublished_version_is_a_failed_build() {
+        let report = |published| graph_indexer::pipeline::IngestReport {
+            workspace_uid: uuid::Uuid::nil(),
+            version_id: 7,
+            version_number: 3,
+            published,
+            violations: json!([{"check": "dangling_edges"}]),
+            stats: json!({}),
+        };
+        assert_eq!(super::ingest_job(&Ok(report(true))).phase, "ready");
+        let failed = super::ingest_job(&Ok(report(false)));
+        assert_eq!(failed.phase, "failed");
+        assert!(failed.error.contains("dangling_edges"), "{}", failed.error);
+        assert_eq!(super::ingest_job(&Err(anyhow::anyhow!("нет базы"))).phase, "failed");
     }
 
     #[test]
