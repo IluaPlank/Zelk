@@ -21,6 +21,13 @@ pub fn decode_source(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| if b < 0x80 { b as char } else { table[(b - 0x80) as usize] }).collect()
 }
 
+/// Число строк файла по одному правилу для индексатора, экстракторов и `source`: строки
+/// декодированного текста, как их режет `str::lines`. Завершающий перевод строки новой
+/// строки не открывает, пустой файл — ноль строк.
+pub fn line_count(bytes: &[u8]) -> usize {
+    decode_source(bytes).lines().count()
+}
+
 /// Страница строк символа для инструмента `source`. Общая для сервера и моста Desktop,
 /// чтобы обе стороны резали текст одинаково.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,6 +336,19 @@ mod tests {
         let stale = page_lines("a\nb\n", 1, 10, 400, 48 * 1024);
         assert_eq!(stale.text, "a\nb\n");
         assert_eq!(stale.next, None, "файл короче символа: продолжения нет");
+    }
+
+    #[test]
+    fn line_count_follows_the_decoded_text() {
+        assert_eq!(line_count(b""), 0);
+        assert_eq!(line_count(b"a"), 1);
+        assert_eq!(line_count(b"a\n"), 1, "завершающий LF не открывает строку");
+        assert_eq!(line_count(b"a\r\nb\r\n"), 2);
+        assert_eq!(line_count(b"a\nb"), 2);
+        assert_eq!(line_count(b"\n"), 1);
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend("а\r\nб\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(line_count(&utf16), 2, "UTF-16: переводы строк в двухбайтовых единицах");
     }
 
     #[test]

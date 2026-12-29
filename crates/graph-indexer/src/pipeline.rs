@@ -2277,11 +2277,11 @@ fn hash_files(list: Vec<scan::ScannedFile>, progress: &ProgressFn, stop: &StopFl
             }
             let head = &bytes[..bytes.len().min(8192)];
             let hash = sha256_hex(&bytes);
-            let binary = head.contains(&0);
+            let binary = looks_binary(head);
             remember_blob(&hash, &bytes, binary);
             Ok(FileInfo {
                 hash,
-                line_count: bytes.iter().filter(|b| **b == b'\n').count() as i32 + i32::from(!bytes.is_empty()),
+                line_count: if binary { 0 } else { extractors::tokens::line_count(&bytes) as i32 },
                 is_binary: binary,
                 rel: f.rel,
                 abs: f.abs,
@@ -2313,6 +2313,12 @@ fn read_hashed(file: &FileInfo) -> std::result::Result<Vec<u8>, Reread> {
 }
 
 /// Копия текста по хешу рядом с программой. Старые сборки её не писали, поэтому для них сравнить код нельзя.
+/// Нулевой байт в начале — двоичный файл. Исключение — UTF-16 LE с BOM: в нём нули на месте
+/// старших байтов латиницы, а `decode_source` читает его как текст.
+fn looks_binary(head: &[u8]) -> bool {
+    head.contains(&0) && !head.starts_with(&[0xFF, 0xFE])
+}
+
 fn remember_blob(hash: &str, bytes: &[u8], binary: bool) {
     if binary || bytes.len() > 5_000_000 {
         return;
@@ -2430,6 +2436,15 @@ mod snapshot_tests {
         std::fs::write(&abs, "x = 2\n").unwrap();
         assert!(matches!(read_hashed(&file), Err(Reread::Changed(_))));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf16_text_is_text_with_the_same_line_count() {
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend("Процедура А()\r\nКонецПроцедуры\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        assert!(!super::looks_binary(&utf16));
+        assert!(super::looks_binary(b"PK\x03\x04\x00\x00"));
+        assert_eq!(extractors::tokens::line_count(&utf16), extractors::tokens::line_count("Процедура А()\nКонецПроцедуры\n".as_bytes()));
     }
 }
 
