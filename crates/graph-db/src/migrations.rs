@@ -96,6 +96,10 @@ const EMBEDDED: &[(&str, &str)] = &[
         "0023_restore_definer_functions",
         include_str!("../../../migrations/0023_restore_definer_functions.sql"),
     ),
+    (
+        "0024_gitlab_builds",
+        include_str!("../../../migrations/0024_gitlab_builds.sql"),
+    ),
 ];
 
 pub fn embedded() -> &'static [(&'static str, &'static str)] {

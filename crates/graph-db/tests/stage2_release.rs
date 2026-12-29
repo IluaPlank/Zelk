@@ -160,18 +160,34 @@ async fn release_checks_hit_postgres() {
     let again = release::accept_webhook(&client, ws, "d1", "main", "aaa", "2026-01-01T00:00:00Z")
         .await
         .unwrap();
-    let stale = release::accept_webhook(&client, ws, "d0", "main", "old", "2025-01-01T00:00:00Z")
+    let reset = release::accept_webhook(&client, ws, "d0", "main", "old", "2025-01-01T00:00:00Z")
         .await
         .unwrap();
     assert_eq!(first, "accepted");
     assert_eq!(again, "duplicate");
-    assert_eq!(stale, "stale");
+    assert_eq!(reset, "accepted", "force-push на старый коммит — законная вершина");
     let tip: String = client
         .query_one("SELECT commit_sha FROM gitlab_branch_tips WHERE workspace_uid = $1 AND branch = 'main'", &[&ws])
         .await
         .unwrap()
         .get(0);
-    assert_eq!(tip, "aaa", "устаревший webhook не откатывает коммит");
+    assert_eq!(tip, "old");
+
+    release::gitlab_build_wanted(&client, ws, "main").await.unwrap();
+    assert!(release::gitlab_due_builds(&client).await.unwrap().contains(&ws));
+    release::gitlab_build_failed(&client, ws, "main", "сеть").await.unwrap();
+    assert!(!release::gitlab_due_builds(&client).await.unwrap().contains(&ws), "повтор отложен");
+    release::gitlab_build_wanted(&client, ws, "main").await.unwrap();
+    assert!(release::gitlab_due_builds(&client).await.unwrap().contains(&ws), "повторная доставка снова запрашивает сборку");
+    release::gitlab_build_done(&client, ws, "main", "bbb").await.unwrap();
+    assert_eq!(release::gitlab_built_sha(&client, ws, "main").await.unwrap().as_deref(), Some("bbb"));
+    assert!(!release::gitlab_due_builds(&client).await.unwrap().contains(&ws));
+    let tip: String = client
+        .query_one("SELECT commit_sha FROM gitlab_branch_tips WHERE workspace_uid = $1 AND branch = 'main'", &[&ws])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(tip, "bbb", "собранная вершина — фактическая");
 
     let secret = "glpat-read-only";
     let secret_id = format!("sec-{slug}");

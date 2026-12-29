@@ -128,6 +128,8 @@ pub struct IngestOptions {
     pub shadow_full_every: Option<u32>,
     /// `[incremental].trust_mtime`: файл с прежними mtime и размером не перечитывается.
     pub trust_mtime: bool,
+    /// Ревизия, известная вызывающему (сборка GitLab из зеркала). `None` — спросить git в корне.
+    pub revision: Option<graph_db::ingest::RevisionRow>,
     /// Запуск SCIP-индексаторов. В тестах фикстур остаётся выключенным.
     pub scip: ScipOptions,
     /// Пустой флаг ничего не останавливает. Панель передаёт свой экземпляр.
@@ -639,7 +641,7 @@ async fn run(
     stamp(&mut tick, "hash", &mut timings);
 
     // ---- Ревизия, версия ----
-    let mut revision = revision::capture(&root);
+    let mut revision = opts.revision.clone().unwrap_or_else(|| revision::capture(&root));
     if revision.dirty_worktree {
         let mut listing: Vec<String> = files.iter().map(|f| format!("{}\0{}", f.rel, f.hash)).collect();
         listing.sort();

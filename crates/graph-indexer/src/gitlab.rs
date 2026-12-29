@@ -64,6 +64,21 @@ pub fn prepare_tree(mirror: &Mirror, branch: &str, commit: Option<&str>, tree: &
     Ok(full)
 }
 
+/// Ревизия сборки из зеркала: полный коммит, родители, дерево и ветка. Каталог `tree` —
+/// не репозиторий, и `git -C tree` ревизию не найдёт или найдёт чужую.
+pub fn tree_revision(mirror: &Mirror, branch: &str, commit: &str) -> Result<graph_db::ingest::RevisionRow, String> {
+    let (parents, tree_hash) = mirror.commit_meta(commit)?;
+    Ok(graph_db::ingest::RevisionRow {
+        vcs_kind: "git".into(),
+        commit_hash: Some(commit.to_string()),
+        parent_commit_hashes: parents,
+        tree_hash: Some(tree_hash),
+        branch_name: Some(branch.to_string()),
+        dirty_worktree: false,
+        worktree_fingerprint: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +120,12 @@ mod tests {
         assert_eq!(full, commit);
         assert_eq!(std::fs::read_to_string(source.tree_dir(&base).join("a.py")).unwrap(), "def f():\n    return 1\n");
         assert_eq!(String::from_utf8(mirror.read_at(&full, "a.py").unwrap()).unwrap(), "def f():\n    return 1\n");
+        let revision = tree_revision(&mirror, "main", &full).unwrap();
+        assert_eq!(revision.commit_hash.as_deref(), Some(commit.as_str()));
+        assert_eq!(revision.tree_hash.as_deref(), Some(git(&origin, &["rev-parse", "HEAD^{tree}"]).as_str()));
+        assert_eq!(revision.branch_name.as_deref(), Some("main"));
+        assert!(revision.parent_commit_hashes.is_empty());
+        assert_ne!(crate::revision::capture(&source.tree_dir(&base)).commit_hash.as_deref(), Some(commit.as_str()), "каталог tree сам ревизию не знает");
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&origin);
     }

@@ -112,6 +112,41 @@ pub async fn branch_tip(
     Ok(row.map(|row| row.get(0)))
 }
 
+/// Сигнал webhook или подключения: ветку нужно сверить с GitLab.
+pub async fn gitlab_build_wanted(client: &impl GenericClient, workspace: Uuid, branch: &str) -> Result<(), Error> {
+    client.execute(include_str!("../sql/release/gitlab_build_wanted.sql"), &[&workspace, &branch]).await?;
+    Ok(())
+}
+
+pub async fn gitlab_build_running(client: &impl GenericClient, workspace: Uuid, branch: &str) -> Result<(), Error> {
+    client.execute(include_str!("../sql/release/gitlab_build_running.sql"), &[&workspace, &branch]).await?;
+    Ok(())
+}
+
+/// Коммит собран и опубликован; он же — наблюдаемая вершина ветки.
+pub async fn gitlab_build_done(client: &impl GenericClient, workspace: Uuid, branch: &str, commit: &str) -> Result<(), Error> {
+    client.execute(include_str!("../sql/release/gitlab_build_done.sql"), &[&workspace, &branch, &commit]).await?;
+    Ok(())
+}
+
+/// Неудача откладывает повтор: 1, 2, 4… минут, не дольше часа.
+pub async fn gitlab_build_failed(client: &impl GenericClient, workspace: Uuid, branch: &str, error: &str) -> Result<(), Error> {
+    client.execute(include_str!("../sql/release/gitlab_build_failed.sql"), &[&workspace, &branch, &error]).await?;
+    Ok(())
+}
+
+pub async fn gitlab_built_sha(client: &impl GenericClient, workspace: Uuid, branch: &str) -> Result<Option<String>, Error> {
+    let row = client.query_opt(include_str!("../sql/release/gitlab_built_sha.sql"), &[&workspace, &branch]).await?;
+    Ok(row.and_then(|row| row.get(0)))
+}
+
+/// Проекты, чью ветку пора сверить: ожидающие, упавшие с наступившим сроком повтора и
+/// оставшиеся «running» после перезапуска.
+pub async fn gitlab_due_builds(client: &impl GenericClient) -> Result<Vec<Uuid>, Error> {
+    let rows = client.query(include_str!("../sql/release/gitlab_due_builds.sql"), &[]).await?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
 pub async fn refresh_dossiers(client: &impl GenericClient, version_id: i64) -> Result<i64, Error> {
     let row = client
         .query_one(include_str!("../sql/release/refresh_dossiers.sql"), &[&version_id])

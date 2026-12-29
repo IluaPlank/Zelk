@@ -46,8 +46,10 @@ struct App {
     /// Каталог данных сервера: зеркала и рабочие каталоги GitLab.
     data_dir: std::path::PathBuf,
     secrets: Option<zelk_server::SecretStore>,
-    /// Проекты, у которых сейчас идёт сборка по webhook: новые события дождутся её цикла.
-    gitlab_busy: Mutex<std::collections::HashSet<Uuid>>,
+    /// Занятые рабочие каталоги GitLab, см. `TreeLease`.
+    gitlab_trees: Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    /// Проекты, чью ветку нужно сверить ещё раз: сигнал пришёл, пока каталог был занят.
+    gitlab_again: Mutex<std::collections::HashSet<Uuid>>,
     jobs: Mutex<HashMap<Uuid, Job>>,
     /// Сессии страницы проверки после входа по паролю панели. Живут до перезапуска сервера.
     sessions: Mutex<Vec<String>>,
@@ -119,12 +121,16 @@ async fn async_main() -> Result<()> {
         webhook_hash: config.server.gitlab_webhook_secret_hash.clone(),
         secrets: zelk_server::SecretStore::open(root.join("data").join("secrets")).ok(),
         data_dir: root.join("data"),
-        gitlab_busy: Mutex::new(std::collections::HashSet::new()),
+        gitlab_trees: Mutex::new(std::collections::HashSet::new()),
+        gitlab_again: Mutex::new(std::collections::HashSet::new()),
         jobs: Mutex::new(HashMap::new()),
         sessions: Mutex::new(Vec::new()),
         attempts: accounts::attempts(),
         dummy_hash: graph_config::hash_secret("unused-password-placeholder").unwrap_or_default(),
     });
+    if let Some(db) = db.clone() {
+        tokio::spawn(gitlab_retry(app_state.clone(), db));
+    }
     let lang = Arc::new(std::sync::RwLock::new(i18n::resolve(config.server.language.as_deref())));
     let slot = Arc::new(tokio::sync::RwLock::new(db));
     let mcp_state = mcp_server::McpState::new(config.clone(), slot, root, lang);
@@ -1087,21 +1093,28 @@ async fn apply(State(app): State<Arc<App>>, Path(ws): Path<Uuid>, Json(body): Js
 
 /// `false` — по проекту уже идёт индексация; её ход в `app.jobs` не трогается.
 fn start_ingest(app: Arc<App>, db: Arc<Database>, ws: Uuid, root: String, name: String) -> bool {
-    {
-        let mut jobs = app.jobs.lock().unwrap();
-        if jobs.get(&ws).is_some_and(|job| !matches!(job.phase.as_str(), "idle" | "ready" | "failed" | "done")) {
-            return false;
-        }
-        jobs.insert(ws, Job { phase: "start".into(), message: "индексация каталога".into(), error: String::new(), done: 0, total: 0 });
+    if !reserve_job(&app, ws, "индексация каталога") {
+        return false;
     }
     tokio::spawn(async move {
-        run_ingest(app, db, ws, root, name).await;
+        run_ingest(app, db, ws, root, name, None).await;
     });
     true
 }
 
+/// Занимает проект в `app.jobs`. Освобождает его конечная фаза: ready, failed, done.
+fn reserve_job(app: &App, ws: Uuid, message: &str) -> bool {
+    let mut jobs = app.jobs.lock().unwrap();
+    if jobs.get(&ws).is_some_and(|job| !matches!(job.phase.as_str(), "idle" | "ready" | "failed" | "done")) {
+        return false;
+    }
+    jobs.insert(ws, Job { phase: "start".into(), message: message.into(), error: String::new(), done: 0, total: 0 });
+    true
+}
+
 /// Одна индексация каталога с прогрессом в `app.jobs`. `true` — версия собрана.
-async fn run_ingest(app: Arc<App>, db: Arc<Database>, ws: Uuid, root: String, name: String) -> bool {
+/// `revision` — ревизия, известная вызывающему; без неё её определяет git в корне.
+async fn run_ingest(app: Arc<App>, db: Arc<Database>, ws: Uuid, root: String, name: String, revision: Option<graph_db::ingest::RevisionRow>) -> bool {
     let watched = app.clone();
     let progress: ProgressFn = Arc::new(move |progress: Progress| {
         watched.jobs.lock().unwrap().insert(
@@ -1116,6 +1129,7 @@ async fn run_ingest(app: Arc<App>, db: Arc<Database>, ws: Uuid, root: String, na
     };
     opts.root = std::path::PathBuf::from(root);
     opts.display_name = Some(name);
+    opts.revision = revision;
     let outcome = graph_indexer::pipeline::ingest(&db, &opts, progress).await;
     let job = ingest_job(&outcome);
     let built = job.phase == "ready";
@@ -1139,79 +1153,124 @@ fn job_failed(app: &App, ws: Uuid, error: String) {
     app.jobs.lock().unwrap().insert(ws, Job { phase: "failed".into(), message: error.clone(), error, done: 0, total: 0 });
 }
 
-/// Подтягивает коммит в зеркало, приводит рабочий каталог к нему и запускает обычную индексацию.
-async fn build_commit(app: &Arc<App>, db: &Arc<Database>, ws: Uuid, source: &graph_indexer::gitlab::Source, commit: &str) -> bool {
-    let Some(secrets) = app.secrets.as_ref() else {
-        job_failed(app, ws, "хранилище секретов недоступно".into());
-        return false;
-    };
-    let mirror = match source.mirror(&app.data_dir, secrets) {
-        Ok(mirror) => mirror,
-        Err(error) => {
-            job_failed(app, ws, error);
-            return false;
-        }
-    };
-    app.jobs.lock().unwrap().insert(ws, Job { phase: "fetch".into(), message: format!("получение коммита {}", &commit[..commit.len().min(12)]), error: String::new(), done: 0, total: 0 });
+/// Рабочий каталог GitLab занят: его меняет или читает одна сборка или подключение.
+struct TreeLease {
+    app: Arc<App>,
+    tree: std::path::PathBuf,
+}
+
+impl TreeLease {
+    fn take(app: &Arc<App>, tree: std::path::PathBuf) -> Option<Self> {
+        app.gitlab_trees.lock().unwrap().insert(tree.clone()).then(|| Self { app: app.clone(), tree })
+    }
+}
+
+impl Drop for TreeLease {
+    fn drop(&mut self) {
+        self.app.gitlab_trees.lock().unwrap().remove(&self.tree);
+    }
+}
+
+/// Сверяет ветку с GitLab: фактическая вершина берётся из удалённого репозитория, не из webhook.
+/// `Ok(true)` — собрана новая вершина, `Ok(false)` — она уже собрана.
+async fn build_tip(app: &Arc<App>, db: &Arc<Database>, ws: Uuid, source: &graph_indexer::gitlab::Source) -> Result<bool, String> {
+    let secrets = app.secrets.as_ref().ok_or("хранилище секретов недоступно")?;
+    let mirror = source.mirror(&app.data_dir, secrets)?;
+    let branch = source.branch.clone();
+    let (mirror, tip) = tokio::task::spawn_blocking(move || mirror.fetch(&branch, None).map(|tip| (mirror, tip)))
+        .await
+        .map_err(|error| error.to_string())??;
+    let client = db.writer().await.map_err(|_| "нет соединения с базой".to_string())?;
+    let built = graph_db::release::gitlab_built_sha(&**client, ws, &source.branch).await.map_err(|err| format!("{err:#}"))?;
+    if built.as_deref() == Some(tip.as_str()) {
+        // Опоздавшая доставка могла переписать наблюдаемую вершину — возвращаем фактическую.
+        graph_db::release::gitlab_build_done(&**client, ws, &source.branch, &tip).await.map_err(|err| format!("{err:#}"))?;
+        return Ok(false);
+    }
+    let name = graph_db::ingest::get_workspace(&**client, ws)
+        .await
+        .map_err(|err| format!("{err:#}"))?
+        .ok_or("проект не найден")?
+        .display_name;
+    drop(client);
+    if !reserve_job(app, ws, &format!("получение коммита {}", &tip[..tip.len().min(12)])) {
+        return Err("каталог уже читается, сборка повторится позже".into());
+    }
     let tree = source.tree_dir(&app.data_dir);
-    let (branch, wanted, tree_for_task) = (source.branch.clone(), commit.to_string(), tree.clone());
-    let prepared = tokio::task::spawn_blocking(move || graph_indexer::gitlab::prepare_tree(&mirror, &branch, Some(&wanted), &tree_for_task)).await;
-    match prepared {
-        Ok(Ok(_)) => {}
+    let (branch, commit, tree_for_task) = (source.branch.clone(), tip.clone(), tree.clone());
+    let revision = match tokio::task::spawn_blocking(move || {
+        mirror.sync_tree(&commit, &tree_for_task)?;
+        graph_indexer::gitlab::tree_revision(&mirror, &branch, &commit)
+    })
+    .await
+    {
+        Ok(Ok(revision)) => revision,
         Ok(Err(error)) => {
-            job_failed(app, ws, error);
-            return false;
+            job_failed(app, ws, error.clone());
+            return Err(error);
         }
         Err(error) => {
             job_failed(app, ws, error.to_string());
-            return false;
+            return Err(error.to_string());
         }
+    };
+    if let Ok(client) = db.writer().await {
+        let _ = graph_db::release::gitlab_build_running(&**client, ws, &source.branch).await;
     }
-    let name = match db.writer().await {
-        Ok(client) => graph_db::ingest::get_workspace(&**client, ws).await.ok().flatten().map(|project| project.display_name),
-        Err(_) => None,
-    };
-    let Some(name) = name else {
-        job_failed(app, ws, "проект не найден".into());
-        return false;
-    };
-    run_ingest(app.clone(), db.clone(), ws, tree.to_string_lossy().into_owned(), name).await
+    if !run_ingest(app.clone(), db.clone(), ws, tree.to_string_lossy().into_owned(), name, Some(revision)).await {
+        return Err(app.jobs.lock().unwrap().get(&ws).map(|job| job.error.clone()).unwrap_or_default());
+    }
+    let client = db.writer().await.map_err(|_| "нет соединения с базой".to_string())?;
+    graph_db::release::gitlab_build_done(&**client, ws, &source.branch, &tip).await.map_err(|err| format!("{err:#}"))?;
+    Ok(true)
 }
 
-/// Сборка по webhook: пока вершина ветки уходит вперёд, собирает её; параллельные события
-/// не запускают вторую сборку, их коммит подхватит цикл уже идущей.
+async fn gitlab_build_failed(db: &Database, ws: Uuid, branch: &str, error: &str) {
+    if let Ok(client) = db.writer().await {
+        let _ = graph_db::release::gitlab_build_failed(&**client, ws, branch, error).await;
+    }
+}
+
+/// Сборка по сигналу: пока вершина ветки уходит вперёд, собирает её. Сигнал, пришедший во время
+/// чужой сборки, остаётся в `gitlab_again` и подхватывается ею перед освобождением каталога.
+/// Неудача записывается в базу и повторяется циклом `gitlab_retry` с нарастающей паузой.
 async fn gitlab_build(app: Arc<App>, db: Arc<Database>, ws: Uuid, source: graph_indexer::gitlab::Source) {
-    let mut built: Option<String> = None;
+    app.gitlab_again.lock().unwrap().insert(ws);
     loop {
-        if !app.gitlab_busy.lock().unwrap().insert(ws) {
-            return;
-        }
-        let mut failed = false;
-        loop {
-            let tip = match db.writer().await {
-                Ok(client) => graph_db::release::branch_tip(&**client, ws, &source.branch).await.ok().flatten(),
-                Err(_) => None,
-            };
-            let Some(tip) = tip else { break };
-            if built.as_deref() == Some(tip.as_str()) {
+        let Some(lease) = TreeLease::take(&app, source.tree_dir(&app.data_dir)) else { return };
+        while app.gitlab_again.lock().unwrap().remove(&ws) {
+            let mut round = Ok(true);
+            while let Ok(true) = round {
+                round = build_tip(&app, &db, ws, &source).await;
+            }
+            if let Err(error) = round {
+                gitlab_build_failed(&db, ws, &source.branch, &error).await;
                 break;
             }
-            if !build_commit(&app, &db, ws, &source, &tip).await {
-                failed = true;
-                break;
+        }
+        drop(lease);
+        if !app.gitlab_again.lock().unwrap().contains(&ws) {
+            return;
+        }
+    }
+}
+
+/// Повторы и восстановление после перезапуска: незавершённые и упавшие сборки с наступившим сроком.
+async fn gitlab_retry(app: Arc<App>, db: Arc<Database>) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    loop {
+        tick.tick().await;
+        let Ok(client) = db.writer().await else { continue };
+        let Ok(due) = graph_db::release::gitlab_due_builds(&**client).await else { continue };
+        for ws in due {
+            let source = graph_db::ingest::get_workspace(&**client, ws)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|project| graph_indexer::gitlab::Source::from_config(&project.config_json));
+            if let Some(source) = source {
+                tokio::spawn(gitlab_build(app.clone(), db.clone(), ws, source));
             }
-            built = Some(tip);
-        }
-        app.gitlab_busy.lock().unwrap().remove(&ws);
-        if failed {
-            return;
-        }
-        let tip = match db.writer().await {
-            Ok(client) => graph_db::release::branch_tip(&**client, ws, &source.branch).await.ok().flatten(),
-            Err(_) => None,
-        };
-        if tip.is_none() || tip == built {
-            return;
         }
     }
 }
@@ -1226,6 +1285,8 @@ struct GitlabConnectBody {
 }
 
 /// Подключает репозиторий GitLab как проект: зеркало, рабочий каталог на вершине ветки, первая индексация.
+/// Каталог занимается до fetch и освобождается после чтения: идущая сборка или индексация
+/// этого же репозитория не увидит подмены файлов, а запрос честно получит отказ.
 async fn gitlab_connect(State(app): State<Arc<App>>, Json(body): Json<GitlabConnectBody>) -> Response {
     let fail = |text: &str| Json(json!({"error": text, "files_changed": false})).into_response();
     let url = body.url.trim().to_string();
@@ -1238,34 +1299,74 @@ async fn gitlab_connect(State(app): State<Arc<App>>, Json(body): Json<GitlabConn
     }
     let Some(db) = app.db.clone() else { return fail(&app.db_error) };
     let Some(secrets) = app.secrets.as_ref() else { return fail("хранилище секретов недоступно") };
+    let probe = graph_indexer::gitlab::Source { url: url.clone(), secret_id: None, branch: branch.clone() };
+    let tree = probe.tree_dir(&app.data_dir);
+    let Some(lease) = TreeLease::take(&app, tree.clone()) else {
+        return fail("репозиторий сейчас собирается, повторите позже");
+    };
+    let mut reserved = None;
+    if let Ok(root) = graph_indexer::pipeline::normalize_root(&tree) {
+        let root = root.to_string_lossy().into_owned();
+        let Ok(client) = db.writer().await else { return fail("нет соединения с базой") };
+        let existing = graph_db::ingest::list_workspaces(&**client).await.ok().and_then(|rows| rows.into_iter().find(|row| row.root_path == root));
+        if let Some(existing) = existing {
+            if !reserve_job(&app, existing.workspace_uid, "подключение GitLab") {
+                return fail("каталог уже читается, дождитесь окончания");
+            }
+            reserved = Some(existing.workspace_uid);
+        }
+    }
+    let release = |error: &str| {
+        if let Some(ws) = reserved {
+            job_failed(&app, ws, error.to_string());
+        }
+        fail(error)
+    };
     let secret_id = match body.token.as_deref().map(str::trim).filter(|token| !token.is_empty()) {
         Some(token) => match secrets.put_readonly(token) {
             Ok(id) => Some(id),
-            Err(_) => return fail("не удалось сохранить токен"),
+            Err(_) => return release("не удалось сохранить токен"),
         },
         None => None,
     };
     let source = graph_indexer::gitlab::Source { url: url.clone(), secret_id: secret_id.clone(), branch: branch.clone() };
     let mirror = match source.mirror(&app.data_dir, secrets) {
         Ok(mirror) => mirror,
-        Err(error) => return fail(&error),
+        Err(error) => return release(&error),
     };
-    let tree = source.tree_dir(&app.data_dir);
     let (fetch_branch, tree_for_task) = (branch.clone(), tree.clone());
-    let commit = match tokio::task::spawn_blocking(move || graph_indexer::gitlab::prepare_tree(&mirror, &fetch_branch, None, &tree_for_task)).await {
-        Ok(Ok(commit)) => commit,
-        Ok(Err(error)) => return fail(&error),
-        Err(error) => return fail(&error.to_string()),
+    let prepared = tokio::task::spawn_blocking(move || {
+        let commit = graph_indexer::gitlab::prepare_tree(&mirror, &fetch_branch, None, &tree_for_task)?;
+        let revision = graph_indexer::gitlab::tree_revision(&mirror, &fetch_branch, &commit)?;
+        Ok::<_, String>((commit, revision))
+    })
+    .await;
+    let (commit, revision) = match prepared {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(error)) => return release(&error),
+        Err(error) => return release(&error.to_string()),
     };
     let default_name = url.trim_end_matches('/').trim_end_matches(".git").rsplit('/').next().unwrap_or("gitlab").to_string();
     let display = body.name.as_deref().map(str::trim).filter(|text| !text.is_empty()).unwrap_or(&default_name).to_string();
     let workspace = match graph_indexer::pipeline::ensure_workspace(&db, &tree, Some(&display)).await {
         Ok(workspace) => workspace,
-        Err(err) => return fail(&format!("{err:#}")),
+        Err(err) => return release(&format!("{err:#}")),
     };
     let ws = workspace.workspace_uid;
+    if reserved != Some(ws) {
+        if !reserve_job(&app, ws, "подключение GitLab") {
+            return release("каталог уже читается, дождитесь окончания");
+        }
+        if let Some(other) = reserved {
+            job_failed(&app, other, "проект подключён заново".into());
+        }
+    }
+    let release = |error: &str| {
+        job_failed(&app, ws, error.to_string());
+        fail(error)
+    };
     {
-        let Ok(client) = db.writer().await else { return fail("нет соединения с базой") };
+        let Ok(client) = db.writer().await else { return release("нет соединения с базой") };
         let mut config = workspace.config_json.clone();
         if !config.is_object() {
             config = json!({});
@@ -1275,10 +1376,27 @@ async fn gitlab_connect(State(app): State<Arc<App>>, Json(body): Json<GitlabConn
             let _ = graph_db::release::remember_secret(&**client, id, ws).await;
         }
         if let Err(err) = graph_db::ingest::update_workspace(&**client, ws, &workspace.display_name, &workspace.primary_stack, &workspace.source_layout, &config).await {
-            return fail(&format!("{err:#}"));
+            return release(&format!("{err:#}"));
         }
+        let _ = graph_db::release::gitlab_build_running(&**client, ws, &branch).await;
     }
-    let _ = start_ingest(app, db, ws, tree.to_string_lossy().into_owned(), workspace.display_name.clone());
+    let (task_app, task_db, task_source, task_commit, name) = (app.clone(), db.clone(), source.clone(), commit.clone(), workspace.display_name.clone());
+    tokio::spawn(async move {
+        let root = tree.to_string_lossy().into_owned();
+        let built = run_ingest(task_app.clone(), task_db.clone(), ws, root, name, Some(revision)).await;
+        if let Ok(client) = task_db.writer().await {
+            let _ = if built {
+                graph_db::release::gitlab_build_done(&**client, ws, &task_source.branch, &task_commit).await
+            } else {
+                let error = task_app.jobs.lock().unwrap().get(&ws).map(|job| job.error.clone()).unwrap_or_default();
+                graph_db::release::gitlab_build_failed(&**client, ws, &task_source.branch, &error).await
+            };
+        }
+        drop(lease);
+        if task_app.gitlab_again.lock().unwrap().contains(&ws) {
+            gitlab_build(task_app, task_db, ws, task_source).await;
+        }
+    });
     Json(json!({
         "id": ws, "name": workspace.display_name, "commit": commit, "branch": branch,
         "token": secret_id.map(|id| format!("secret:{}", &id[..8])), "started": true, "files_changed": false
@@ -1436,17 +1554,19 @@ async fn gitlab_webhook(
     }
     match graph_db::release::accept_webhook(&**client, ws, &delivery, &push.branch, &push.commit, &push.committed_at).await {
         Ok(status) => {
-            // Сборку запускает только принятое событие по ветке проекта; ответ GitLab не ждёт её конца.
-            if status == "accepted" {
-                let source = graph_db::ingest::get_workspace(&**client, ws)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|project| graph_indexer::gitlab::Source::from_config(&project.config_json))
-                    .filter(|source| source.branch == push.branch);
-                if let Some(source) = source {
-                    tokio::spawn(gitlab_build(app.clone(), db.clone(), ws, source));
+            // Событие по ветке проекта — сигнал сверить её с GitLab. Повторная доставка тоже сигнал:
+            // ею GitLab повторяет сообщение, сборка по которому могла не состояться.
+            let source = graph_db::ingest::get_workspace(&**client, ws)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|project| graph_indexer::gitlab::Source::from_config(&project.config_json))
+                .filter(|source| source.branch == push.branch);
+            if let Some(source) = source {
+                if graph_db::release::gitlab_build_wanted(&**client, ws, &source.branch).await.is_err() {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
                 }
+                tokio::spawn(gitlab_build(app.clone(), db.clone(), ws, source));
             }
             (StatusCode::OK, Json(json!({"status": status}))).into_response()
         }
