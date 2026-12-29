@@ -802,21 +802,22 @@ async fn run(
                 .into_par_iter()
                 .map(|(fi, key)| {
                     if stop.requested() {
-                        return (fi, key, ParseOutcome { status: ParseStatus::SyntaxError, error: Some("сборка остановлена".into()), artifact: None });
+                        return Ok((fi, key, ParseOutcome { status: ParseStatus::SyntaxError, error: Some("сборка остановлена".into()), artifact: None }));
                     }
                     let cu = &cus_ref[placed_ref[fi].cu.unwrap()];
-                    let outcome = match std::fs::read(&files_ref[fi].abs) {
+                    let outcome = match read_hashed(&files_ref[fi]) {
                         Ok(bytes) => adapters_ref[cu.adapter].parse_syntax(placed_ref[fi].class.format, &bytes),
-                        Err(e) => ParseOutcome { status: ParseStatus::SyntaxError, error: Some(e.to_string()), artifact: None },
+                        Err(Reread::Changed(error)) => return Err(anyhow!(error)),
+                        Err(Reread::Io(e)) => ParseOutcome { status: ParseStatus::SyntaxError, error: Some(e.to_string()), artifact: None },
                     };
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if n % 200 == 0 || n == miss_total {
                         report(&progress, "parse", n, miss_total, i18n::t(lang, "indexer.parse-syntax"));
                     }
-                    (fi, key, outcome)
+                    Ok((fi, key, outcome))
                 })
-                .collect()
-        })
+                .collect::<Result<Vec<_>>>()
+        })?
     };
     let new_rows: Vec<db::NewArtifact> = tokio::task::block_in_place(|| {
         parsed
@@ -2097,7 +2098,11 @@ async fn repair_artifacts(
         if !placed[fi].class.parse {
             continue;
         }
-        let bytes = std::fs::read(&files[fi].abs).with_context(|| format!("чтение {}", files[fi].rel))?;
+        let bytes = match read_hashed(&files[fi]) {
+            Ok(bytes) => bytes,
+            Err(Reread::Changed(error)) => return Err(anyhow!(error)),
+            Err(Reread::Io(err)) => return Err(anyhow!("чтение {}: {err}", files[fi].rel)),
+        };
         let outcome = adapters[cus[ci].adapter].parse_syntax(placed[fi].class.format, &bytes);
         let manifest = adapters[cus[ci].adapter].manifest();
         rows.push(db::NewArtifact {
@@ -2282,6 +2287,21 @@ fn hash_files(list: Vec<scan::ScannedFile>, progress: &ProgressFn, stop: &StopFl
         .collect()
 }
 
+enum Reread {
+    Io(std::io::Error),
+    Changed(String),
+}
+
+/// Байты для разбора — те же, что дали хеш версии. Артефакт хранится по этому хешу, и разбор
+/// изменившегося между чтениями файла лёг бы в кэш под чужим ключом.
+fn read_hashed(file: &FileInfo) -> std::result::Result<Vec<u8>, Reread> {
+    let bytes = std::fs::read(&file.abs).map_err(Reread::Io)?;
+    if sha256_hex(&bytes) != file.hash {
+        return Err(Reread::Changed(format!("файл {} изменился во время сборки, запустите её заново", file.rel)));
+    }
+    Ok(bytes)
+}
+
 /// Копия текста по хешу рядом с программой. Старые сборки её не писали, поэтому для них сравнить код нельзя.
 fn remember_blob(hash: &str, bytes: &[u8], binary: bool) {
     if binary || bytes.len() > 5_000_000 {
@@ -2367,6 +2387,32 @@ fn occurrence_key(
         occurrence.raw.clone(),
         occurrence.expected_edge_kind.clone(),
     )
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{FileInfo, Reread, read_hashed, sha256_hex};
+
+    #[test]
+    fn file_changed_after_hashing_is_not_parsed() {
+        let dir = std::env::temp_dir().join(format!("zelk-snapshot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let abs = dir.join("a.py");
+        std::fs::write(&abs, "x = 1\n").unwrap();
+        let file = FileInfo {
+            rel: "a.py".into(),
+            abs: abs.clone(),
+            size: 6,
+            mtime_ns: 0,
+            hash: sha256_hex(b"x = 1\n"),
+            line_count: 1,
+            is_binary: false,
+        };
+        assert_eq!(read_hashed(&file).ok().as_deref(), Some(&b"x = 1\n"[..]));
+        std::fs::write(&abs, "x = 2\n").unwrap();
+        assert!(matches!(read_hashed(&file), Err(Reread::Changed(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
