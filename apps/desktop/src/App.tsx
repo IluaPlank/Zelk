@@ -150,6 +150,9 @@ export default function App() {
   const [isAdmin, setIsAdmin] = useState(false);
   const [needsAdmin, setNeedsAdmin] = useState(false);
   const [signedIn, setSignedIn] = useState(false);
+  const authGeneration = useRef(0);
+  // Последний запрос каждого вида: ответ более раннего, пришедший позже, не показывается.
+  const latest = useRef({ search: 0, symbol: 0, diff: 0, quality: 0 });
   const [loginError, setLoginError] = useState("");
 
   useEffect(() => {
@@ -361,10 +364,15 @@ export default function App() {
     if (projectId) localStorage.setItem("zelk-project", projectId);
   }, [projectId]);
 
+  // Каждый вход, выход и смена сервера или сессии начинают новое поколение: ответ о состоянии
+  // входа, запрошенный в прежнем поколении, отбрасывается.
   useEffect(() => {
-    fetch(`${settings.server}/api/auth/status`, { headers: settings.token ? { Authorization: `Bearer ${settings.token}` } : {} })
+    const generation = ++authGeneration.current;
+    const abort = new AbortController();
+    fetch(`${settings.server}/api/auth/status`, { headers: settings.token ? { Authorization: `Bearer ${settings.token}` } : {}, signal: abort.signal })
       .then((response) => response.json())
       .then((body) => {
+        if (generation !== authGeneration.current) return;
         setNeedsAdmin(Boolean(body && body.needs_admin));
         if (body && body.login) {
           setSignedIn(true);
@@ -376,8 +384,9 @@ export default function App() {
         }
       })
       .catch(() => {
-        setSignedIn(false);
+        if (generation === authGeneration.current) setSignedIn(false);
       });
+    return () => abort.abort();
   }, [settings.server, settings.token]);
 
   useEffect(() => {
@@ -429,11 +438,14 @@ export default function App() {
 
   async function reloadQuality() {
     if (!projectId) return;
+    const ticket = ++latest.current.quality;
+    let body;
     try {
-      setQuality(await api(`/api/projects/${projectId}/quality`));
+      body = await api(`/api/projects/${projectId}/quality`);
     } catch (err) {
-      setQuality({ error: String(err) });
+      body = { error: String(err) };
     }
+    if (ticket === latest.current.quality && openProjectId.current === projectId) setQuality(body);
   }
 
   useEffect(() => {
@@ -507,24 +519,29 @@ export default function App() {
       return;
     }
     setSearching(true);
+    const ticket = ++latest.current.search;
+    let body;
     try {
-      const body = await api(`/api/projects/${projectId}/symbols?q=${encodeURIComponent(query.trim())}`);
-      setHits(body);
+      body = await api(`/api/projects/${projectId}/symbols?q=${encodeURIComponent(query.trim())}`);
     } catch (err) {
-      setHits({ error: String(err) });
-    } finally {
-      setSearching(false);
+      body = { error: String(err) };
     }
+    if (ticket !== latest.current.search) return;
+    setSearching(false);
+    if (openProjectId.current === projectId) setHits(body);
   }
 
   async function openSymbol(item) {
     setDetailId(item.id);
     setDetail({ loading: true });
+    const ticket = ++latest.current.symbol;
+    let body;
     try {
-      setDetail(await api(`/api/projects/${projectId}/symbols/${item.id}`));
+      body = await api(`/api/projects/${projectId}/symbols/${item.id}`);
     } catch (err) {
-      setDetail({ error: String(err) });
+      body = { error: String(err) };
     }
+    if (ticket === latest.current.symbol && openProjectId.current === projectId) setDetail(body);
   }
 
   async function reloadVersions() {
@@ -615,6 +632,7 @@ export default function App() {
   }
 
   function togglePick(id) {
+    latest.current.diff++;
     setPicked((current) => {
       if (current.includes(id)) return current.filter((item) => item !== id);
       return [...current, id].slice(-2);
@@ -624,7 +642,9 @@ export default function App() {
 
   async function compare() {
     if (picked.length < 2) return;
+    const ticket = ++latest.current.diff;
     const body = await api(`/api/projects/${projectId}/diff?base=${picked[0]}&head=${picked[1]}`);
+    if (ticket !== latest.current.diff || openProjectId.current !== projectId) return;
     setDiff(body.error ? { error: body.error } : body);
   }
 
@@ -720,6 +740,7 @@ export default function App() {
       setLoginError("Адрес сервера: http:// или https:// и имя хоста.");
       return;
     }
+    const generation = ++authGeneration.current;
     try {
       const response = await fetch(`${server}/api/auth/login`, {
         method: "POST",
@@ -727,6 +748,7 @@ export default function App() {
         body: JSON.stringify({ login: loginName.trim(), password: loginPassword }),
       });
       const body = await readJson(response);
+      if (generation !== authGeneration.current) return;
       if (!response.ok || !body.token) {
         setLoginError(body.error || "Неверный логин или пароль.");
         return;
@@ -743,6 +765,7 @@ export default function App() {
   }
 
   async function leave() {
+    ++authGeneration.current;
     try {
       await api("/api/auth/logout", { method: "POST" });
     } catch {
