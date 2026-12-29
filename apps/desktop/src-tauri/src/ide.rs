@@ -103,11 +103,10 @@ pub fn write_project_token(root: &Path, token: &str, project_id: &str, mcp_url: 
     if token.is_empty() || project_id.is_empty() || mcp_url.is_empty() {
         return Err("Сервер не выдал токен.".into());
     }
-    let tracked = mcp_json_tracked(root);
-    let authorization = if tracked { "Bearer ${env:ZELK_MCP_TOKEN}".to_string() } else { format!("Bearer {token}") };
+    let git = git_state(root);
     let mcp_file = root.join(".cursor").join("mcp.json");
     let existing = std::fs::read_to_string(&mcp_file).unwrap_or_default();
-    let merged = merge_project_mcp(&existing, mcp_url, project_id, &authorization)?;
+    merge_project_mcp(&existing, mcp_url, project_id, ENV_AUTHORIZATION)?;
 
     let dir = root.join(".mcpgraph");
     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
@@ -117,25 +116,34 @@ pub fn write_project_token(root: &Path, token: &str, project_id: &str, mcp_url: 
         body.push_str(&stacks.join(","));
         body.push('\n');
     }
-    ignore_token(root, &dir)?;
-    if tracked {
-        let env_file = dir.join("mcp.env");
-        std::fs::write(&env_file, format!("ZELK_MCP_TOKEN={token}\n")).map_err(|err| err.to_string())?;
-        restrict_to_owner(&env_file);
-        let _ = exclude_git_path(root, ".mcpgraph/mcp.env");
-    }
+    ignore_token(root, &dir, &git)?;
     let file = dir.join("token");
     std::fs::write(&file, body).map_err(|err| err.to_string())?;
     restrict_to_owner(&file);
+    let token_in_json = match &git {
+        GitState::Outside => true,
+        GitState::Repo { tracked: false, prefix, exclude } => {
+            exclude_git_path(exclude, &format!("{prefix}.cursor/mcp.json")).is_ok() && git_ignores(root, ".cursor/mcp.json")
+        }
+        GitState::Repo { tracked: true, .. } | GitState::Unknown => false,
+    };
+    let authorization = if token_in_json {
+        format!("Bearer {token}")
+    } else {
+        let env_file = dir.join("mcp.env");
+        std::fs::write(&env_file, format!("ZELK_MCP_TOKEN={token}\n")).map_err(|err| err.to_string())?;
+        restrict_to_owner(&env_file);
+        ENV_AUTHORIZATION.to_string()
+    };
+    let merged = merge_project_mcp(&existing, mcp_url, project_id, &authorization)?;
     if let Some(parent) = mcp_file.parent() {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
     std::fs::write(&mcp_file, merged).map_err(|err| err.to_string())?;
-    if root.join(".git").is_dir() && !tracked {
-        let _ = exclude_git_path(root, ".cursor/mcp.json");
-    }
     write_project_rules(root, stacks)
 }
+
+const ENV_AUTHORIZATION: &str = "Bearer ${env:ZELK_MCP_TOKEN}";
 
 /// Дописывает Bearer в уже существующую HTTP-запись Zelk. Если такой записи нет, добавляет `Zelk`.
 /// Командные серверы (мост `--bridge` и чужие программы) не переписывает.
@@ -207,26 +215,66 @@ fn url_path_is_mcp(url: &str) -> bool {
     url.trim_end_matches('/').ends_with("/mcp")
 }
 
-fn mcp_json_tracked(root: &Path) -> bool {
-    if !root.join(".git").is_dir() {
-        return false;
-    }
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "--error-unmatch", "--", ".cursor/mcp.json"])
-        .output()
-        .is_ok_and(|out| out.status.success())
+/// Положение проекта относительно Git. Форму `.git` не разбираем сами: в worktree это файл,
+/// во вложенном каталоге его нет вовсе. Отвечает сам Git.
+#[derive(Debug, PartialEq, Eq)]
+enum GitState {
+    /// Ни в каком репозитории: токен в `mcp.json` не попадёт в Git.
+    Outside,
+    /// `prefix` — путь проекта от корня рабочей копии со слешем на конце, `exclude` — файл `info/exclude`.
+    Repo { tracked: bool, prefix: String, exclude: PathBuf },
+    /// Рядом есть `.git`, но Git не ответил: считаем, что файл может уйти в коммит.
+    Unknown,
 }
 
-fn exclude_git_path(root: &Path, rel: &str) -> std::io::Result<()> {
-    let info = root.join(".git").join("info");
-    if !root.join(".git").is_dir() {
-        return Ok(());
+fn git_state(root: &Path) -> GitState {
+    let output = git(root, &["rev-parse", "--show-prefix", "--git-path", "info/exclude"]);
+    let Some(output) = output.filter(|output| output.status.success()) else {
+        return if inside_dot_git(root) { GitState::Unknown } else { GitState::Outside };
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    let (Some(prefix), Some(exclude)) = (lines.next(), lines.next()) else {
+        return GitState::Unknown;
+    };
+    let exclude = PathBuf::from(exclude.trim());
+    let exclude = if exclude.is_absolute() { exclude } else { root.join(exclude) };
+    let tracked = match git(root, &["ls-files", "--error-unmatch", "--", ".cursor/mcp.json"]).map(|out| out.status.code()) {
+        Some(Some(0)) => true,
+        Some(Some(1)) => false,
+        _ => return GitState::Unknown,
+    };
+    GitState::Repo { tracked, prefix: prefix.trim().to_string(), exclude }
+}
+
+fn git(root: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(root).args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
     }
-    std::fs::create_dir_all(&info)?;
-    let path = info.join("exclude");
-    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    command.output().ok()
+}
+
+fn git_ignores(root: &Path, rel: &str) -> bool {
+    git(root, &["check-ignore", "-q", "--", rel]).is_some_and(|out| out.status.success())
+}
+
+fn inside_dot_git(root: &Path) -> bool {
+    root.ancestors().any(|dir| dir.join(".git").exists())
+}
+
+fn exclude_git_path(path: &Path, rel: &str) -> std::io::Result<()> {
+    if let Some(info) = path.parent() {
+        std::fs::create_dir_all(info)?;
+    }
+    let mut text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
+    };
     if text.lines().any(|line| line.trim() == rel) {
         return Ok(());
     }
@@ -267,9 +315,10 @@ pub fn write_project_rules(root: &Path, stacks: &[String]) -> Result<(), String>
 
 /// Исключает токен из Git до записи самого токена. `.mcpgraph/.gitignore` действует и тогда,
 /// когда репозиторий начинается выше корня проекта. Без правила токен не пишется.
-fn ignore_token(root: &Path, dir: &Path) -> Result<(), String> {
+fn ignore_token(root: &Path, dir: &Path, git: &GitState) -> Result<(), String> {
     ensure_ignore_line(&dir.join(".gitignore"), "token")?;
-    if root.join(".git").exists() {
+    ensure_ignore_line(&dir.join(".gitignore"), "mcp.env")?;
+    if *git != GitState::Outside {
         ensure_ignore_line(&root.join(".gitignore"), ".mcpgraph/token")?;
     }
     Ok(())
@@ -418,7 +467,8 @@ mod tests {
     fn token_file_stays_out_of_git_and_is_not_removed_with_the_program() {
         let root = std::env::temp_dir().join(format!("zelk-token-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        run_git(&root, &["init", "-q"]);
         std::fs::write(root.join(".gitignore"), "target\n").unwrap();
         write_project_token(&root, "cg_secret", "11111111-1111-1111-1111-111111111111", "http://127.0.0.1:9020/mcp", &["1c".into()]).unwrap();
         let token = std::fs::read_to_string(root.join(".mcpgraph").join("token")).unwrap();
@@ -484,6 +534,73 @@ mod tests {
         let result = write_project_token(&root, "cg_secret", "11111111-1111-1111-1111-111111111111", "http://127.0.0.1:9020/mcp", &[]);
         assert!(result.is_err());
         assert!(!root.join(".mcpgraph").join("token").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn secret_in_git(root: &Path) -> bool {
+        let saved = std::fs::read_to_string(root.join(".cursor").join("mcp.json")).unwrap();
+        saved.contains("cg_secret") && !git_ignores(root, ".cursor/mcp.json")
+    }
+
+    #[test]
+    fn tracked_mcp_json_in_a_subdirectory_gets_no_token() {
+        let repo = std::env::temp_dir().join(format!("zelk-token-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        let root = repo.join("project");
+        std::fs::create_dir_all(root.join(".cursor")).unwrap();
+        run_git(&repo, &["init", "-q"]);
+        std::fs::write(root.join(".cursor").join("mcp.json"), "{}\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-q", "-m", "init"]);
+        write_project_token(&root, "cg_secret", "11111111-1111-1111-1111-111111111111", "http://127.0.0.1:9020/mcp", &[]).unwrap();
+        let saved = std::fs::read_to_string(root.join(".cursor").join("mcp.json")).unwrap();
+        assert!(!saved.contains("cg_secret"), "{saved}");
+        assert!(saved.contains("${env:ZELK_MCP_TOKEN}"));
+        assert!(git_ignores(&root, ".mcpgraph/mcp.env"));
+        assert!(git_ignores(&root, ".mcpgraph/token"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn untracked_mcp_json_in_a_worktree_is_excluded_before_the_token_is_written() {
+        let base = std::env::temp_dir().join(format!("zelk-token-wt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let main = base.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        run_git(&main, &["init", "-q"]);
+        std::fs::write(main.join("readme"), "x\n").unwrap();
+        run_git(&main, &["add", "."]);
+        run_git(&main, &["commit", "-q", "-m", "init"]);
+        let tree = base.join("tree");
+        run_git(&main, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+        assert!(tree.join(".git").is_file());
+        write_project_token(&tree, "cg_secret", "11111111-1111-1111-1111-111111111111", "http://127.0.0.1:9020/mcp", &[]).unwrap();
+        assert!(!secret_in_git(&tree));
+        assert!(git_ignores(&tree, ".cursor/mcp.json"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn broken_git_keeps_the_token_out_of_mcp_json() {
+        let root = std::env::temp_dir().join(format!("zelk-token-broken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".git"), "gitdir: missing\n").unwrap();
+        write_project_token(&root, "cg_secret", "11111111-1111-1111-1111-111111111111", "http://127.0.0.1:9020/mcp", &[]).unwrap();
+        let saved = std::fs::read_to_string(root.join(".cursor").join("mcp.json")).unwrap();
+        assert!(!saved.contains("cg_secret"), "{saved}");
+        assert!(root.join(".mcpgraph").join("mcp.env").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
 
