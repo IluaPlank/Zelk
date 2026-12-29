@@ -50,6 +50,15 @@ impl Attempts {
         true
     }
 
+    /// Попытка, до проверки пароля в которой дело не дошло, не считается неудачей.
+    pub fn refund(&mut self, keys: &[&str]) {
+        for key in keys {
+            if let Some(entry) = self.hits.get_mut(*key) {
+                entry.0 = entry.0.saturating_sub(1);
+            }
+        }
+    }
+
     /// Верный пароль снимает счёт учётной записи и возвращает попытку адресу.
     pub fn succeed(&mut self, account: &str, peer: &str) {
         self.hits.remove(account);
@@ -121,10 +130,16 @@ pub async fn login(
     if !app.attempts.lock().unwrap().begin(&[(&account_key, ACCOUNT_ATTEMPTS), (&peer_key, PEER_ATTEMPTS)]) {
         return denied(StatusCode::TOO_MANY_REQUESTS, "слишком много попыток, подождите");
     }
-    let Ok(client) = db.writer().await else {
-        return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой");
+    let unchecked = |app: &App| {
+        app.attempts.lock().unwrap().refund(&[&account_key, &peer_key]);
+        denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой")
     };
-    let stored = graph_db::users::password_hash(&**client, &login).await.ok().flatten();
+    let Ok(client) = db.writer().await else {
+        return unchecked(&app);
+    };
+    let Ok(stored) = graph_db::users::password_hash(&**client, &login).await else {
+        return unchecked(&app);
+    };
     let dummy = app.dummy_hash.clone();
     let hash = stored.clone().unwrap_or(dummy);
     let password = body.password.clone();
@@ -136,6 +151,7 @@ pub async fn login(
     if !accepted || stored_hash.is_empty() {
         return denied(StatusCode::UNAUTHORIZED, "неверный логин или пароль");
     }
+    app.attempts.lock().unwrap().succeed(&account_key, &peer_key);
     let Some(account) = graph_db::users::by_login(&**client, &login).await.ok().flatten() else {
         return denied(StatusCode::UNAUTHORIZED, "неверный логин или пароль");
     };
@@ -148,7 +164,6 @@ pub async fn login(
         return denied(StatusCode::SERVICE_UNAVAILABLE, "сессия не создана");
     }
     let _ = graph_db::users::touch_login(&**client, &login).await;
-    app.attempts.lock().unwrap().succeed(&account_key, &peer_key);
     let mut response = Json(json!({
         "token": token,
         "login": account.login,

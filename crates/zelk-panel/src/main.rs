@@ -1683,6 +1683,21 @@ mod tests {
         assert!(!attempts.begin(&[(&fresh, ACCOUNT_ATTEMPTS), (&peer, PEER_ATTEMPTS)]), "адрес исчерпан по всем учётным записям");
     }
 
+    #[test]
+    fn attempts_without_a_password_check_are_returned() {
+        use crate::accounts::{ACCOUNT_ATTEMPTS, Attempts, PEER_ATTEMPTS, attempt_keys};
+        let mut attempts = Attempts::new();
+        let (admin, peer) = attempt_keys("admin", "10.0.0.1".parse().unwrap());
+        for _ in 0..ACCOUNT_ATTEMPTS * 3 {
+            assert!(attempts.begin(&[(&admin, ACCOUNT_ATTEMPTS), (&peer, PEER_ATTEMPTS)]), "база недоступна: попытки не копятся");
+            attempts.refund(&[&admin, &peer]);
+        }
+        for _ in 0..ACCOUNT_ATTEMPTS {
+            assert!(attempts.begin(&[(&admin, ACCOUNT_ATTEMPTS), (&peer, PEER_ATTEMPTS)]));
+        }
+        assert!(!attempts.begin(&[(&admin, ACCOUNT_ATTEMPTS), (&peer, PEER_ATTEMPTS)]), "неверные пароли по-прежнему считаются");
+    }
+
     async fn access_seen(uri: &str, method: axum::http::Method) -> String {
         use axum::extract::Request;
         use axum::middleware::{self, Next};
