@@ -174,25 +174,39 @@ pub async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap)
     })).into_response()
 }
 
-pub fn route_needs_admin(method: &axum::http::Method, path: &str) -> bool {
-    path.starts_with("/api/admin/")
-        || (method == axum::http::Method::POST && (path == "/api/projects" || path == "/api/gitlab/projects"))
-        || (method == axum::http::Method::DELETE && path.starts_with("/api/projects/") && path.matches('/').count() == 3)
+/// `route` — шаблон сработавшего маршрута (`MatchedPath`), а не строка запроса:
+/// `%2F`, `%31` и подобные записи одного адреса дают один и тот же шаблон.
+pub fn route_needs_admin(method: &axum::http::Method, route: &str) -> bool {
+    route.starts_with("/api/admin/")
+        || (method == axum::http::Method::POST && (route == "/api/projects" || route == "/api/gitlab/projects"))
+        || (method == axum::http::Method::DELETE && route == PROJECT_ROUTE)
 }
 
-/// `None` — маршрут не про проект. `Some(write)` — нужно право чтения или записи.
-pub fn project_access(method: &axum::http::Method, path: &str) -> Option<bool> {
-    let rest = path.strip_prefix("/api/projects/")?;
-    let id = rest.split('/').next()?;
-    if Uuid::parse_str(id).is_err() {
-        return None;
+const PROJECT_ROUTE: &str = "/api/projects/{ws}";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectAccess {
+    /// Маршрут не про проект.
+    None,
+    Project { ws: Uuid, write: bool },
+    /// Маршрут проекта, но идентификатор не разобран: запрос отклоняется.
+    Invalid,
+}
+
+/// `params` — уже декодированные параметры маршрута, те же, что получит обработчик через `Path`.
+pub fn project_access(method: &axum::http::Method, route: &str, params: &[(String, String)]) -> ProjectAccess {
+    let Some(rest) = route.strip_prefix(PROJECT_ROUTE) else {
+        return ProjectAccess::None;
+    };
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return ProjectAccess::None;
     }
-    let tail = rest.split_once('/').map(|(_, tail)| tail).unwrap_or("");
-    let write = matches!(
-        (method.as_str(), tail),
-        ("POST", "apply" | "rollback" | "tools" | "tools/fetch") | ("DELETE", _) | ("POST", _)
-    ) && tail != "token";
-    Some(write)
+    let Some(ws) = params.iter().find(|(name, _)| name == "ws").and_then(|(_, value)| Uuid::parse_str(value).ok()) else {
+        return ProjectAccess::Invalid;
+    };
+    let tail = rest.trim_start_matches('/');
+    let write = matches!(method.as_str(), "POST" | "PUT" | "DELETE") && tail != "token";
+    ProjectAccess::Project { ws, write }
 }
 
 #[derive(Deserialize)]

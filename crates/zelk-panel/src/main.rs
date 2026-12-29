@@ -215,17 +215,16 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
     {
         return cors(StatusCode::FORBIDDEN.into_response(), &origin, local_origin);
     }
-    // Webhook GitLab проверяет собственный секрет `X-Gitlab-Token`.
-    let path = request.uri().path().to_string();
     let method = request.method().clone();
-    let webhook = path.starts_with("/api/webhooks/gitlab/");
-    let public = webhook
-        || path == "/api/auth/login"
-        || path == "/api/auth/status"
-        || path == "/api/status"
-        || (path == "/" && method == axum::http::Method::GET)
-        || path == "/login"
-        || path == "/logout";
+    let (route, params, request) = route_of(request).await;
+    // Webhook GitLab проверяет собственный секрет `X-Gitlab-Token`.
+    let public = route == "/api/webhooks/gitlab/{ws}"
+        || route == "/api/auth/login"
+        || route == "/api/auth/status"
+        || route == "/api/status"
+        || (route == "/" && method == axum::http::Method::GET)
+        || route == "/login"
+        || route == "/logout";
     if public {
         return cors(next.run(request).await, &origin, local_origin);
     }
@@ -246,15 +245,13 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
     let Some(user) = accounts::resolve(&db, &headers).await else {
         return cors((StatusCode::UNAUTHORIZED, Json(json!({"error": "нужен вход"}))).into_response(), &origin, local_origin);
     };
-    if accounts::route_needs_admin(&method, &path) && !user.is_admin {
+    if accounts::route_needs_admin(&method, &route) && !user.is_admin {
         return cors((StatusCode::FORBIDDEN, Json(json!({"error": "нужны права администратора"}))).into_response(), &origin, local_origin);
     }
-    if let Some(write) = accounts::project_access(&method, &path) {
-        if !user.is_admin {
-            let id = path.trim_start_matches("/api/projects/").split('/').next().unwrap_or("");
-            let Ok(ws) = uuid::Uuid::parse_str(id) else {
-                return cors(StatusCode::NOT_FOUND.into_response(), &origin, local_origin);
-            };
+    match accounts::project_access(&method, &route, &params) {
+        accounts::ProjectAccess::None => {}
+        accounts::ProjectAccess::Invalid => return cors(StatusCode::NOT_FOUND.into_response(), &origin, local_origin),
+        accounts::ProjectAccess::Project { ws, write } if !user.is_admin => {
             let role = if write { "developer" } else { "read_only" };
             let allowed = match db.writer().await {
                 Ok(client) => graph_db::release::grant_allows(&**client, &user.login, ws, role).await.unwrap_or(false),
@@ -264,10 +261,24 @@ async fn guard(State(app): State<Arc<App>>, request: Request, next: Next) -> Res
                 return cors((StatusCode::FORBIDDEN, Json(json!({"error": "нет права на этот проект"}))).into_response(), &origin, local_origin);
             }
         }
+        accounts::ProjectAccess::Project { .. } => {}
     }
     let mut request = request;
     request.extensions_mut().insert(user);
     cors(next.run(request).await, &origin, local_origin)
+}
+
+/// Шаблон сработавшего маршрута и его декодированные параметры. Без маршрута — пустой шаблон:
+/// такой запрос не публичен и после входа получит 404 от маршрутизатора.
+async fn route_of(request: Request) -> (String, Vec<(String, String)>, Request) {
+    use axum::extract::{FromRequestParts, MatchedPath, RawPathParams};
+    let (mut parts, body) = request.into_parts();
+    let route = parts.extensions.get::<MatchedPath>().map(|matched| matched.as_str().to_string()).unwrap_or_default();
+    let params = match RawPathParams::from_request_parts(&mut parts, &()).await {
+        Ok(params) => params.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect(),
+        Err(_) => Vec::new(),
+    };
+    (route, params, Request::from_parts(parts, body))
 }
 
 fn cors(mut response: Response, origin: &str, allow: bool) -> Response {
@@ -1479,6 +1490,48 @@ mod tests {
         assert_eq!(config["semantic"]["use"]["python"], json!(true));
     }
 
+    async fn access_seen(uri: &str, method: axum::http::Method) -> String {
+        use axum::extract::Request;
+        use axum::middleware::{self, Next};
+        use axum::routing::{delete, get};
+        use tower::ServiceExt;
+        async fn probe(request: Request, _next: Next) -> axum::response::Response {
+            let method = request.method().clone();
+            let (route, params, _) = super::route_of(request).await;
+            let access = crate::accounts::project_access(&method, &route, &params);
+            let admin = crate::accounts::route_needs_admin(&method, &route);
+            axum::response::IntoResponse::into_response(format!("{route} {access:?} admin={admin}"))
+        }
+        let router = axum::Router::new()
+            .route("/api/projects/{ws}/versions", get(|| async {}))
+            .route("/api/projects/{ws}", delete(|| async {}))
+            .layer(middleware::from_fn(probe));
+        let request = axum::http::Request::builder().method(method).uri(uri).body(axum::body::Body::empty()).unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn percent_encoded_project_id_is_checked_as_the_decoded_one() {
+        let id = "11111111-1111-1111-1111-111111111111";
+        let plain = access_seen(&format!("/api/projects/{id}/versions"), axum::http::Method::GET).await;
+        let encoded = access_seen("/api/projects/%311111111-1111-1111-1111-111111111111/versions", axum::http::Method::GET).await;
+        assert_eq!(plain, format!("/api/projects/{{ws}}/versions Project {{ ws: {id}, write: false }} admin=false"));
+        assert_eq!(encoded, plain);
+    }
+
+    #[tokio::test]
+    async fn encoded_delete_of_a_project_still_needs_an_admin() {
+        let seen = access_seen("/api/projects/%311111111-1111-1111-1111-111111111111", axum::http::Method::DELETE).await;
+        assert!(seen.ends_with("write: true } admin=true"), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn unparsed_project_id_is_refused() {
+        let seen = access_seen("/api/projects/not-a-uuid/versions", axum::http::Method::GET).await;
+        assert!(seen.contains("Invalid"), "{seen}");
+    }
 }
 
 async fn read_versions(app: &App, ws: Uuid) -> Option<Result<Vec<graph_db::ui::VersionRow>, graph_db::Error>> {
