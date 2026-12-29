@@ -103,6 +103,9 @@ pub fn write_project_token(root: &Path, token: &str, project_id: &str, mcp_url: 
     if token.is_empty() || project_id.is_empty() || mcp_url.is_empty() {
         return Err("Сервер не выдал токен.".into());
     }
+    if !root.is_dir() {
+        return Err(format!("папка проекта не найдена: {}", root.display()));
+    }
     let git = git_state(root);
     let mcp_file = root.join(".cursor").join("mcp.json");
     let existing = std::fs::read_to_string(&mcp_file).unwrap_or_default();

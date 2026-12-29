@@ -4,6 +4,7 @@ mod bridge;
 mod ide;
 mod local_find;
 mod local_read;
+mod local_roots;
 
 fn main() {
     if std::env::args().any(|arg| arg == "--bridge") {
@@ -12,7 +13,7 @@ fn main() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![ide_status, ide_set, write_project_token, installed_server, panel_token_get, panel_token_set])
+        .invoke_handler(tauri::generate_handler![ide_status, ide_set, write_project_token, local_root_get, local_root_set, installed_server, panel_token_get, panel_token_set])
         .run(tauri::generate_context!())
         .expect("окно Zelk");
 }
@@ -29,9 +30,31 @@ fn ide_set(ide: String, enabled: bool) -> Result<(), String> {
     ide::set_enabled(&ide::homes(), kind, enabled, &command.display().to_string())
 }
 
+/// Токен пишется только в папку, которую пользователь сопоставил этому проекту этого сервера.
 #[tauri::command]
-fn write_project_token(root: String, token: String, project_id: String, mcp_url: String, stacks: Option<Vec<String>>) -> Result<(), String> {
-    ide::write_project_token(std::path::Path::new(&root), &token, &project_id, &mcp_url, stacks.as_deref().unwrap_or(&[]))
+fn write_project_token(
+    server: String,
+    token: String,
+    project_id: String,
+    mcp_url: Option<String>,
+    mcp_port: u16,
+    mcp_scheme: String,
+    stacks: Option<Vec<String>>,
+) -> Result<String, String> {
+    let root = local_roots::get(&local_roots::store_path(), &server, &project_id)?.ok_or("Выберите папку проекта на этом компьютере.")?;
+    let url = local_roots::mcp_url(&server, mcp_url.as_deref(), mcp_port, &mcp_scheme)?;
+    ide::write_project_token(&root, &token, &project_id, &url, stacks.as_deref().unwrap_or(&[]))?;
+    Ok(root.display().to_string())
+}
+
+#[tauri::command]
+fn local_root_get(server: String, project_id: String) -> Result<Option<String>, String> {
+    Ok(local_roots::get(&local_roots::store_path(), &server, &project_id)?.map(|root| root.display().to_string()))
+}
+
+#[tauri::command]
+fn local_root_set(server: String, project_id: String, root: String) -> Result<String, String> {
+    local_roots::set(&local_roots::store_path(), &server, &project_id, std::path::Path::new(&root)).map(|root| root.display().to_string())
 }
 
 #[tauri::command]

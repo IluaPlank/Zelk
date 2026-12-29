@@ -193,8 +193,16 @@ export default function App() {
       showToast("Токен записывается в окне Zelk.", false);
       return;
     }
-    if (!project || !project.root) {
-      showToast("Сначала выберите проект. Без папки токен записать некуда.", false);
+    if (!project) {
+      showToast("Сначала выберите проект.", false);
+      return;
+    }
+    const server = settings.server;
+    try {
+      const known = await window.__TAURI_INTERNALS__.invoke("local_root_get", { server, projectId: project.id });
+      if (!known && !(await chooseLocalRoot())) return;
+    } catch (error) {
+      showToast(String(error && error.message || error), false);
       return;
     }
     const body: ProjectToken | { error: string } = await api(`/api/projects/${project.id}/token`, { method: "POST" });
@@ -203,16 +211,34 @@ export default function App() {
       return;
     }
     try {
-      await window.__TAURI_INTERNALS__.invoke("write_project_token", {
-        root: project.root,
+      const root: string = await window.__TAURI_INTERNALS__.invoke("write_project_token", {
+        server,
         token: body.token,
         projectId: body.project_id,
         mcpUrl: body.mcp_url,
+        mcpPort: body.mcp_port,
+        mcpScheme: body.mcp_scheme,
         stacks: Array.isArray(body.stacks) ? body.stacks : [],
       });
-      showToast("Токен записан в .mcpgraph и в .cursor/mcp.json. Обновите MCP в Cursor, и агент увидит инструменты.");
+      showToast(`Токен записан в ${root}: .mcpgraph и .cursor/mcp.json. Обновите MCP в Cursor, и агент увидит инструменты.`);
     } catch (error) {
       showToast(String(error && error.message || error), false);
+    }
+  }
+
+  /** Папка рабочей копии выбранного проекта на этой машине: путь на сервере здесь не годится. */
+  async function chooseLocalRoot(): Promise<boolean> {
+    if (!inDesktop() || !project) return false;
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ directory: true, multiple: false, title: `Рабочая копия «${project.name}» на этом компьютере` });
+    if (typeof picked !== "string" || !picked) return false;
+    try {
+      const saved: string = await window.__TAURI_INTERNALS__.invoke("local_root_set", { server: settings.server, projectId: project.id, root: picked });
+      showToast(`Папка проекта на этом компьютере: ${saved}`);
+      return true;
+    } catch (error) {
+      showToast(String(error && error.message || error), false);
+      return false;
     }
   }
 
@@ -972,6 +998,7 @@ export default function App() {
               ))}
               {inDesktop() ? null : <p className="lead">Галки работают в окне Zelk.</p>}
               <button type="button" className="quiet" onClick={writeToken}>Записать токен в выбранный проект</button>
+              {inDesktop() ? <button type="button" className="quiet" onClick={() => void chooseLocalRoot()}>Папка проекта на этом компьютере…</button> : null}
             </div>
             {isAdmin ? (
               <details className="extra">

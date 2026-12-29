@@ -38,6 +38,8 @@ struct App {
     hash: String,
     panel_port: u16,
     mcp_port: u16,
+    /// `server.public_mcp_url`: адрес MCP для клиентов на других машинах.
+    public_mcp_url: String,
     database_label: String,
     tools_dir: std::path::PathBuf,
     bsl_jar: String,
@@ -114,6 +116,7 @@ async fn async_main() -> Result<()> {
         hash: config.server.panel_password_hash.clone(),
         panel_port: port,
         mcp_port: config.mcp.port,
+        public_mcp_url: config.server.public_mcp_url.clone(),
         database_label: format!("{}:{}/{}", endpoint.host, endpoint.port, endpoint.db_name),
         tools_dir: tool_manager::expand_tools_dir(&config.semantic.tools_dir),
         bsl_jar: config.mcp.bsl_jar.clone(),
@@ -812,16 +815,15 @@ async fn issue_project_token(
     let token = mcp_server::new_token();
     let issued = graph_db::users::insert_token(&**client, ws, &mcp_server::token_hash(&token), &user.login, "окно", None).await;
     match issued.map(|()| token) {
-        Ok(token) => {
-            let scheme = if graph_config::listen_requires_tls(&app.bind) { "https" } else { "http" };
-            let host = if app.bind == "0.0.0.0" || app.bind == "::" || app.bind == "[::]" { "127.0.0.1" } else { app.bind.as_str() };
-            Json(json!({
-                "token": token,
-                "project_id": ws,
-                "mcp_url": format!("{scheme}://{host}:{}/mcp", app.mcp_port),
-                "stacks": stacks,
-            })).into_response()
-        }
+        Ok(token) => Json(json!({
+            "token": token,
+            "project_id": ws,
+            "mcp_url": graph_config::advertised_mcp_url(&app.public_mcp_url, &app.bind, app.mcp_port),
+            "mcp_port": app.mcp_port,
+            "mcp_scheme": if graph_config::listen_requires_tls(&app.bind) { "https" } else { "http" },
+            "stacks": stacks,
+        }))
+        .into_response(),
         Err(err) => Json(json!({"error": format!("{err:#}")})).into_response(),
     }
 }

@@ -53,7 +53,10 @@ export interface GitlabConnected {
 export interface ProjectToken {
   token: string;
   project_id: string;
-  mcp_url: string;
+  /** `null` — сервер слушает все адреса и своего внешнего имени не знает. */
+  mcp_url: string | null;
+  mcp_port: number;
+  mcp_scheme: "http" | "https";
   stacks: string[];
 }
 
@@ -122,7 +125,9 @@ export interface DesktopCommands {
   installed_server: Record<string, never>;
   ide_status: Record<string, never>;
   ide_set: { ide: IdeName; enabled: boolean };
-  write_project_token: { root: string; token: string; projectId: string; mcpUrl: string; stacks: string[] };
+  write_project_token: { server: string; token: string; projectId: string; mcpUrl: string | null; mcpPort: number; mcpScheme: string; stacks: string[] };
+  local_root_get: { server: string; projectId: string };
+  local_root_set: { server: string; projectId: string; root: string };
   panel_token_get: { server: string };
   panel_token_set: { server: string; token: string };
 }
