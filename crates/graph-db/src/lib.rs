@@ -151,6 +151,30 @@ fn dotenv_value(text: &str, key: &str) -> Option<String> {
 pub struct Database {
     writer_pool: Pool,
     reader_pool: Pool,
+    canceller: Canceller,
+}
+
+/// Отмена запроса идёт отдельным соединением и требует того же TLS, что и пул.
+#[derive(Clone)]
+pub struct Canceller {
+    tls: Option<MakeTlsConnector>,
+}
+
+impl Canceller {
+    fn for_endpoint(endpoint: &DbEndpoint) -> Result<Self, Error> {
+        if graph_config::host_is_loopback(&endpoint.host) {
+            return Ok(Self { tls: None });
+        }
+        Ok(Self { tls: Some(tls_connector(&endpoint.host, ssl_root(endpoint))?) })
+    }
+
+    pub async fn cancel(&self, token: tokio_postgres::CancelToken) -> Result<(), Error> {
+        match &self.tls {
+            Some(tls) => token.cancel_query(tls.clone()).await?,
+            None => token.cancel_query(NoTls).await?,
+        }
+        Ok(())
+    }
 }
 
 pub struct DbConn {
@@ -210,6 +234,7 @@ impl Database {
         let db = Self {
             writer_pool,
             reader_pool,
+            canceller: Canceller::for_endpoint(endpoint)?,
         };
         db.server_version_num().await?;
         Ok(db)
@@ -221,6 +246,10 @@ impl Database {
 
     pub async fn reader(&self) -> Result<DbConn, Error> {
         Ok(DbConn::new(self.reader_pool.get().await?))
+    }
+
+    pub fn canceller(&self) -> Canceller {
+        self.canceller.clone()
     }
 
     /// Раз в полминуты закрывает свободные соединения, которые простояли дольше минуты.

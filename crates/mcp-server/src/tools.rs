@@ -327,10 +327,13 @@ pub async fn execute(input: CallIn<'_>) -> Result<CallOk, CallErr> {
         CallErr::Db("ошибка чтения графа".into())
     })?;
     let token = client.cancel_token();
+    let canceller = input.db.canceller();
     let notify = input.cancel.clone();
     let killer = tokio::spawn(async move {
         notify.notified().await;
-        let _ = token.cancel_query(tokio_postgres::NoTls).await;
+        if let Err(err) = canceller.cancel(token).await {
+            eprintln!("mcp: отмена запроса не дошла до PostgreSQL: {err}");
+        }
     });
     // Инструмент `code` закрепляет версию графа в сеансе соединения. Пока закрепление не снято,
     // соединение помечено и при любом выходе (включая отброшенное будущее) закроется, а не вернётся в пул.

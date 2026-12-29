@@ -631,7 +631,8 @@ mcp-err-db = база данных недоступна
 mcp-err-token = токен не найден, отозван или просрочен
 mcp-err-scope = у токена нет права graph:read
 mcp-err-project-mismatch = x-project-id не совпадает с токеном
-mcp-err-session = сессия MCP от другого проекта
+mcp-err-session = сессия MCP от другого проекта или токена
+mcp-err-duplicate-id = вызов с этим id запроса ещё выполняется
 
 mcp-cursor-stale = cursor_stale: между страницами опубликована новая версия. Повторите запрос без cursor.
 mcp-cursor-mismatch = cursor_mismatch: курсор от другого запроса. Повторите без cursor.

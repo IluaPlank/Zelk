@@ -47,26 +47,33 @@ const SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(24 * 360
 /// Ограничение размера тела запроса `/mcp`.
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-fn remember_session(map: &mut HashMap<String, (Uuid, Instant)>, session: String, ws: Uuid) -> bool {
+/// Сессия принадлежит токену, которым её открыли, а не только проекту.
+pub struct Session {
+    ws: Uuid,
+    owner: String,
+    seen: Instant,
+}
+
+fn remember_session(map: &mut HashMap<String, Session>, session: String, auth: &Auth) -> bool {
     let now = Instant::now();
-    map.retain(|_, (_, seen)| now.duration_since(*seen) < SESSION_TTL);
+    map.retain(|_, known| now.duration_since(known.seen) < SESSION_TTL);
     if !map.contains_key(&session) && map.len() >= MAX_SESSIONS {
         return false;
     }
-    map.insert(session, (ws, now));
+    map.insert(session, Session { ws: auth.ws, owner: auth.owner.clone(), seen: now });
     true
 }
 
-/// Ключ вызова в работе: проект, сессия и JSON-RPC id. Одинаковые id разных клиентов не пересекаются.
-fn inflight_key(ws: Uuid, headers: &HeaderMap, id: &Value) -> String {
+/// Ключ вызова в работе: проект, токен, сессия и JSON-RPC id. Одинаковые id разных клиентов
+/// не пересекаются даже без сессии: у каждого клиента свой токен.
+fn inflight_key(auth: &Auth, headers: &HeaderMap, id: &Value) -> String {
     let session = header_str(headers, "mcp-session-id").unwrap_or("");
-    format!("{ws}|{session}|{id}")
+    format!("{}|{}|{session}|{id}", auth.ws, auth.owner)
 }
 
 struct Inflight {
     notify: Arc<Notify>,
     flag: Arc<AtomicBool>,
-    ws: Uuid,
 }
 
 pub struct McpState {
@@ -76,7 +83,7 @@ pub struct McpState {
     pub cache: Mutex<ResponseCache>,
     pub heavy: Mutex<HashMap<Uuid, Arc<Semaphore>>>,
     pub(crate) inflight: Mutex<HashMap<String, Inflight>>,
-    pub sessions: Mutex<HashMap<String, (Uuid, Instant)>>,
+    pub sessions: Mutex<HashMap<String, Session>>,
     pub root: PathBuf,
     pub lang: Arc<SyncRwLock<i18n::Lang>>,
 }
@@ -147,7 +154,7 @@ async fn delete_mcp(State(st): State<Arc<McpState>>, headers: HeaderMap) -> Stat
     if let Some(id) = header_str(&headers, "mcp-session-id") {
         let mut map = st.sessions.lock().unwrap();
         match map.get(id) {
-            Some((ws, _)) if *ws == auth.ws => {
+            Some(known) if known.ws == auth.ws && known.owner == auth.owner => {
                 map.remove(id);
             }
             Some(_) => return StatusCode::NOT_FOUND,
@@ -171,8 +178,8 @@ async fn post_mcp(State(st): State<Arc<McpState>>, headers: HeaderMap, body: Byt
         Err(resp) => return resp,
     };
     if id.is_none() {
-        if method == "notifications/cancelled" {
-            cancel_inflight(&st, &params, auth.ws, &headers);
+        if method == "notifications/cancelled" && adopt_session(&st, &headers, &auth).is_ok() {
+            cancel_inflight(&st, &params, &auth, &headers);
         }
         return StatusCode::ACCEPTED.into_response();
     }
@@ -210,7 +217,7 @@ async fn post_mcp(State(st): State<Arc<McpState>>, headers: HeaderMap, body: Byt
     let mut res = (StatusCode::OK, JsonBody(response)).into_response();
     if method == "initialize" {
         let session = Uuid::new_v4().to_string();
-        if !remember_session(&mut st.sessions.lock().unwrap(), session.clone(), auth.ws) {
+        if !remember_session(&mut st.sessions.lock().unwrap(), session.clone(), &auth) {
             return rpc_http(StatusCode::SERVICE_UNAVAILABLE, &Value::Null, -32000, &i18n::t(st.lang(), "mcp.err.busy"));
         }
         res.headers_mut().insert("mcp-session-id", session.parse().unwrap_or(header::HeaderValue::from_static("session")));
@@ -221,6 +228,8 @@ async fn post_mcp(State(st): State<Arc<McpState>>, headers: HeaderMap, body: Byt
 struct Auth {
     ws: Uuid,
     principal: String,
+    /// Хеш токена: у каждого выданного токена свой.
+    owner: String,
 }
 
 enum Fail {
@@ -267,8 +276,10 @@ async fn call_tool(st: &Arc<McpState>, auth: &Auth, id: &Value, params: &Value, 
     let db = db(st).await?;
     let notify = Arc::new(Notify::new());
     let flag = Arc::new(AtomicBool::new(false));
-    let key = inflight_key(auth.ws, headers, id);
-    st.inflight.lock().unwrap().insert(key.clone(), Inflight { notify: notify.clone(), flag: flag.clone(), ws: auth.ws });
+    let key = inflight_key(auth, headers, id);
+    if !claim_inflight(&mut st.inflight.lock().unwrap(), &key, Inflight { notify: notify.clone(), flag: flag.clone() }) {
+        return Err(Fail::Rpc(-32600, i18n::t(lang, "mcp.err.duplicate-id")));
+    }
     let permit = if tools::is_heavy(name) {
         let sem = {
             let mut map = st.heavy.lock().unwrap();
@@ -331,13 +342,20 @@ fn tool_message(lang: i18n::Lang, err: CallErr) -> String {
     }
 }
 
-fn cancel_inflight(st: &McpState, params: &Value, ws: Uuid, headers: &HeaderMap) {
+/// Второй вызов с тем же id, пока первый в работе, отклоняется: иначе он затёр бы запись
+/// первого, и отмена досталась бы не тому вызову.
+fn claim_inflight(map: &mut HashMap<String, Inflight>, key: &str, job: Inflight) -> bool {
+    if map.contains_key(key) {
+        return false;
+    }
+    map.insert(key.to_string(), job);
+    true
+}
+
+fn cancel_inflight(st: &McpState, params: &Value, auth: &Auth, headers: &HeaderMap) {
     let Some(id) = params.get("requestId").or_else(|| params.get("request_id")) else { return };
-    let key = inflight_key(ws, headers, id);
+    let key = inflight_key(auth, headers, id);
     if let Some(job) = st.inflight.lock().unwrap().get(&key) {
-        if job.ws != ws {
-            return;
-        }
         job.flag.store(true, Ordering::SeqCst);
         job.notify.notify_one();
     }
@@ -386,7 +404,7 @@ async fn authenticate(st: &McpState, headers: &HeaderMap) -> Result<Auth, Respon
         }
     }
     let _ = graph_db::release::record_access(&**client, &principal, ws, "read").await;
-    Ok(Auth { ws, principal })
+    Ok(Auth { ws, principal, owner: hash })
 }
 
 async fn db(st: &McpState) -> Result<Arc<Database>, Fail> {
@@ -403,14 +421,14 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
 fn adopt_session(st: &McpState, headers: &HeaderMap, auth: &Auth) -> Result<(), Response> {
     let Some(session) = header_str(headers, "mcp-session-id") else { return Ok(()) };
     let mut map = st.sessions.lock().unwrap();
-    match map.get(session).map(|(ws, _)| *ws) {
-        Some(ws) if ws == auth.ws => {
-            map.insert(session.to_string(), (ws, Instant::now()));
+    match map.get_mut(session) {
+        Some(known) if known.ws == auth.ws && known.owner == auth.owner => {
+            known.seen = Instant::now();
             Ok(())
         }
         Some(_) => Err(rpc_http(StatusCode::NOT_FOUND, &Value::Null, -32001, &i18n::t(st.lang(), "mcp.err.session"))),
         None => {
-            if remember_session(&mut map, session.to_string(), auth.ws) {
+            if remember_session(&mut map, session.to_string(), auth) {
                 Ok(())
             } else {
                 Err(rpc_http(StatusCode::SERVICE_UNAVAILABLE, &Value::Null, -32000, &i18n::t(st.lang(), "mcp.err.busy")))
@@ -479,23 +497,45 @@ mod tests {
         assert_eq!(tool_message(i18n::Lang::Ru, CallErr::Db("ошибка чтения графа".into())), "ошибка чтения графа");
     }
 
+    fn auth(ws: Uuid, owner: &str) -> Auth {
+        Auth { ws, principal: "dev".into(), owner: owner.into() }
+    }
+
+    fn job() -> Inflight {
+        Inflight { notify: Arc::new(Notify::new()), flag: Arc::new(AtomicBool::new(false)) }
+    }
+
     #[test]
     fn sessions_are_capped_and_requests_of_two_clients_do_not_collide() {
         let ws = Uuid::new_v4();
+        let me = auth(ws, "t1");
         let mut map = HashMap::new();
         for i in 0..MAX_SESSIONS {
-            assert!(remember_session(&mut map, format!("s{i}"), ws));
+            assert!(remember_session(&mut map, format!("s{i}"), &me));
         }
-        assert!(!remember_session(&mut map, "extra".into(), ws));
-        assert!(remember_session(&mut map, "s0".into(), ws));
+        assert!(!remember_session(&mut map, "extra".into(), &me));
+        assert!(remember_session(&mut map, "s0".into(), &me));
 
         let mut first = HeaderMap::new();
         first.insert("mcp-session-id", "a".parse().unwrap());
         let mut second = HeaderMap::new();
         second.insert("mcp-session-id", "b".parse().unwrap());
         let id = json!(1);
-        assert_ne!(inflight_key(ws, &first, &id), inflight_key(ws, &second, &id));
-        assert_ne!(inflight_key(ws, &first, &id), inflight_key(Uuid::new_v4(), &first, &id));
+        assert_ne!(inflight_key(&me, &first, &id), inflight_key(&me, &second, &id));
+        assert_ne!(inflight_key(&me, &first, &id), inflight_key(&auth(Uuid::new_v4(), "t1"), &first, &id));
+    }
+
+    #[test]
+    fn two_clients_without_a_session_keep_their_calls_apart_and_a_reused_id_is_refused() {
+        let ws = Uuid::new_v4();
+        let none = HeaderMap::new();
+        let id = json!(7);
+        let (one, two) = (auth(ws, "t1"), auth(ws, "t2"));
+        assert_ne!(inflight_key(&one, &none, &id), inflight_key(&two, &none, &id), "один проект, разные токены");
+        let mut map = HashMap::new();
+        assert!(claim_inflight(&mut map, &inflight_key(&one, &none, &id), job()));
+        assert!(claim_inflight(&mut map, &inflight_key(&two, &none, &id), job()));
+        assert!(!claim_inflight(&mut map, &inflight_key(&one, &none, &id), job()), "тот же id в работе");
     }
 }
 
