@@ -72,6 +72,8 @@ pub struct Form {
     pub admin_login: String,
     pub admin_account_password: String,
     pub volume_action: String,
+    /// Том Docker из прежнего `config.toml`. Пусто — том первой установки.
+    pub volume: String,
 }
 
 impl Default for Form {
@@ -105,6 +107,7 @@ impl Default for Form {
             admin_login: "admin".into(),
             admin_account_password: String::new(),
             volume_action: String::new(),
+            volume: String::new(),
         }
     }
 }
@@ -135,6 +138,7 @@ pub struct Resolved {
     pub autostart: bool,
     pub language: i18n::Lang,
     pub image_tag: String,
+    pub volume: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,6 +224,9 @@ impl Form {
         if !graph_config::valid_image_tag(self.image_tag.trim()) {
             return Err("Тег образа PostgreSQL: буквы, цифры, точка, дефис и подчёркивание.".into());
         }
+        if !self.volume.trim().is_empty() && !crate::reinstall::valid_docker_name(self.volume.trim()) {
+            return Err("Имя тома Docker: строчные латинские буквы, цифры, точка, дефис и подчёркивание.".into());
+        }
         let tls_cert = self.tls_cert.trim().to_string();
         let tls_key = self.tls_key.trim().to_string();
         if !loopback {
@@ -265,6 +272,7 @@ impl Form {
             autostart: self.autostart,
             language: lang,
             image_tag: self.image_tag.trim().to_string(),
+            volume: self.volume.trim().to_string(),
         })
     }
 
@@ -305,6 +313,7 @@ impl Form {
             autostart: false,
             language: lang,
             image_tag: self.image_tag.trim().to_string(),
+            volume: self.volume.trim().to_string(),
         }
     }
 }
@@ -330,6 +339,7 @@ pub fn render_config(form: &Resolved) -> String {
     let ssl_root = toml_string(&form.ssl_root_cert);
     let language = toml_string(form.language.as_str());
     let image_tag = toml_string(&form.image_tag);
+    let volume_line = if form.volume.is_empty() { String::new() } else { format!("volume = {}\n", toml_string(&form.volume)) };
     format!(
         r#"[database]
 deployment_mode = "{mode}"
@@ -345,7 +355,7 @@ mcp_readonly_user = {reader}
 mcp_readonly_password = {reader_password}
 ssl_root_cert = {ssl_root}
 image_tag = {image_tag}
-
+{volume_line}
 [database.native]
 host = {native_host}
 port = {native_port}
@@ -458,15 +468,22 @@ pub fn render_compose(form: &Resolved) -> String {
         Mode::Docker => form.db_port,
         Mode::Native => 5433,
     };
-    let db = &form.db_name;
-    let admin = &form.admin_user;
+    let volume = crate::reinstall::volume_or_default(&form.volume);
+    compose_text(&form.image_tag, &form.admin_user, &form.db_name, port, &volume)
+}
+
+/// Том объявлен внешним с точным именем: compose не придумывает своё имя, а `down -v` его не удаляет.
+pub fn compose_text(image: &str, admin: &str, db: &str, port: u16, volume: &str) -> String {
+    let project = crate::reinstall::compose_project();
+    let container = crate::reinstall::container_name();
+    let mount = crate::reinstall::data_mount(image);
     let buffers = "2GB";
     format!(
-        r#"name: code-graph
+        r#"name: {project}
 services:
   postgres:
     image: postgres:{image}
-    container_name: code-graph-postgres
+    container_name: {container}
     shm_size: 1g
     command:
       - postgres
@@ -483,7 +500,7 @@ services:
     ports:
       - "127.0.0.1:{port}:5432"
     volumes:
-      - code_graph_pgdata:/var/lib/postgresql
+      - code_graph_pgdata:{mount}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U {admin} -d {db}"]
       interval: 5s
@@ -493,12 +510,9 @@ services:
 
 volumes:
   code_graph_pgdata:
+    external: true
+    name: {volume}
 "#,
-        db = db,
-        admin = admin,
-        port = port,
-        buffers = buffers,
-        image = form.image_tag,
     )
 }
 
@@ -704,7 +718,26 @@ mod tests {
             autostart: false,
             language: i18n::Lang::Ru,
             image_tag: "18.6-alpine".into(),
+            volume: String::new(),
         }
+    }
+
+    #[test]
+    fn compose_mounts_the_named_volume_on_the_data_directory_of_the_version() {
+        let mut form = sample(Mode::Docker);
+        let text = render_compose(&form);
+        assert!(text.contains("code_graph_pgdata:/var/lib/postgresql\n"), "{text}");
+        assert!(text.contains("external: true\n    name: code-graph_code_graph_pgdata"), "{text}");
+        form.image_tag = "17-alpine".into();
+        form.volume = "code-graph_code_graph_pgdata_17".into();
+        let text = render_compose(&form);
+        assert!(text.contains("code_graph_pgdata:/var/lib/postgresql/data\n"), "{text}");
+        assert!(text.contains("name: code-graph_code_graph_pgdata_17"), "{text}");
+        let config: Config = toml::from_str(&render_config(&form)).unwrap();
+        assert_eq!(config.database.docker.volume, "code-graph_code_graph_pgdata_17");
+        form.volume.clear();
+        let config: Config = toml::from_str(&render_config(&form)).unwrap();
+        assert_eq!(config.database.docker.volume, "");
     }
 
     #[test]

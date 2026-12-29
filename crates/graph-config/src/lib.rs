@@ -96,6 +96,9 @@ pub struct DbEndpoint {
     /// Тег образа контейнера, например `18.6-alpine`. Для установленного PostgreSQL не используется.
     #[serde(default = "default_image_tag")]
     pub image_tag: String,
+    /// Том Docker с данными. Пусто — том первой установки; после смены основной версии здесь новое имя.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub volume: String,
 }
 
 fn default_image_tag() -> String {

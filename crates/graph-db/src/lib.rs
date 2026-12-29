@@ -283,6 +283,13 @@ pub async fn bootstrap(
     Database::connect(endpoint).await
 }
 
+/// Роли Zelk без схемы. Нужны до `pg_restore`: дамп назначает им владельцев и права,
+/// а роли в дамп одной базы не попадают.
+pub async fn ensure_roles(client: &impl GenericClient) -> Result<(), Error> {
+    client.batch_execute(include_str!("../sql/db/ensure_roles.sql")).await?;
+    Ok(())
+}
+
 /// Применяет недостающие встроенные миграции к уже развёрнутой базе. Возвращает применённые версии.
 pub async fn apply_migrations(config: &Config, admin: &AdminCredentials) -> Result<Vec<String>, Error> {
     let endpoint = config.database.active();
