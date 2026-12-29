@@ -614,7 +614,7 @@ struct ListedPython {
 }
 
 fn discover_python_paths() -> Vec<ListedPython> {
-    let mut listed = Vec::new();
+    let mut listed: Vec<ListedPython> = Vec::new();
     #[cfg(windows)]
     {
         let text = spawn_text(Path::new("py"), &["-0p"], Duration::from_secs(8));
