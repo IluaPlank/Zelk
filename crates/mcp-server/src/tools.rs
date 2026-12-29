@@ -799,32 +799,8 @@ fn read_symbol_body(root: &Path, rel: &str, start: i32, end: i32, offset: i32) -
     let full = locate_source(root, rel)?;
     let bytes = std::fs::read(&full).map_err(|_| CallErr::Unavailable(format!("файл не открывается: {rel}")))?;
     let text = extractors::tokens::decode_source(&bytes);
-    let mut stop = end;
-    let mut truncated = false;
-    if stop - from + 1 > SOURCE_LINE_CAP {
-        stop = from + SOURCE_LINE_CAP - 1;
-        truncated = true;
-    }
-    let mut out = String::new();
-    let mut last = from - 1;
-    for (idx, line) in text.lines().enumerate() {
-        let number = idx as i32 + 1;
-        if number < from {
-            continue;
-        }
-        if number > stop {
-            break;
-        }
-        if out.len() + line.len() + 1 > SOURCE_BYTE_CAP {
-            truncated = true;
-            break;
-        }
-        out.push_str(line);
-        out.push('\n');
-        last = number;
-    }
-    let next = if truncated || last < end { Some(last + 1).filter(|n| *n <= end) } else { None };
-    Ok((out, truncated, next))
+    let page = local_search::page_lines(&text, from.into(), end.into(), SOURCE_LINE_CAP.into(), SOURCE_BYTE_CAP);
+    Ok((page.text, page.truncated, page.next.and_then(|n| i32::try_from(n).ok())))
 }
 
 fn claim_path(raw: &str) -> Result<String, CallErr> {
