@@ -126,6 +126,8 @@ pub struct IngestOptions {
     pub full_rebuild_threshold: Option<f64>,
     /// Каждая K-я запрошенная инкрементальная сборка выполняется полностью. `None` — 20, `Some(0)` выключает.
     pub shadow_full_every: Option<u32>,
+    /// `[incremental].trust_mtime`: файл с прежними mtime и размером не перечитывается.
+    pub trust_mtime: bool,
     /// Запуск SCIP-индексаторов. В тестах фикстур остаётся выключенным.
     pub scip: ScipOptions,
     /// Пустой флаг ничего не останавливает. Панель передаёт свой экземпляр.
@@ -160,6 +162,7 @@ impl IngestOptions {
             max_parallel_overlay_builds: Some(config.team.max_parallel_overlay_builds),
             full_rebuild_threshold: Some(config.incremental.full_rebuild_threshold),
             shadow_full_every: Some(config.incremental.shadow_full_every),
+            trust_mtime: config.incremental.trust_mtime,
             scip: ScipOptions {
                 enabled: true,
                 tools_dir: tool_manager::expand_tools_dir(&config.semantic.tools_dir),
@@ -556,7 +559,7 @@ async fn run(
         let mut dirty = Vec::new();
         for (i, f) in scanned.files.iter().enumerate() {
             if let Some(prev) = base.files.get(&f.rel) {
-                if prev.mtime_ns == f.mtime_ns && prev.size == f.size as i64 {
+                if metadata_vouches(opts.trust_mtime, prev.mtime_ns, prev.size, f) {
                     slots[i] = Some(FileInfo {
                         hash: prev.hash.clone(),
                         line_count: prev.line_count,
@@ -2287,6 +2290,11 @@ fn hash_files(list: Vec<scan::ScannedFile>, progress: &ProgressFn, stop: &StopFl
         .collect()
 }
 
+/// Время изменения и размер не доказывают равенство содержимого: без явной настройки файл хешируется.
+fn metadata_vouches(trust_mtime: bool, prev_mtime_ns: i64, prev_size: i64, file: &scan::ScannedFile) -> bool {
+    trust_mtime && prev_mtime_ns == file.mtime_ns && prev_size == file.size as i64
+}
+
 enum Reread {
     Io(std::io::Error),
     Changed(String),
@@ -2391,7 +2399,15 @@ fn occurrence_key(
 
 #[cfg(test)]
 mod snapshot_tests {
-    use super::{FileInfo, Reread, read_hashed, sha256_hex};
+    use super::{FileInfo, Reread, metadata_vouches, read_hashed, sha256_hex};
+
+    #[test]
+    fn same_mtime_and_size_is_rehashed_unless_the_setting_allows_it() {
+        let file = crate::scan::ScannedFile { rel: "a.py".into(), abs: "a.py".into(), size: 6, mtime_ns: 42 };
+        assert!(!metadata_vouches(false, 42, 6, &file));
+        assert!(metadata_vouches(true, 42, 6, &file));
+        assert!(!metadata_vouches(true, 41, 6, &file));
+    }
 
     #[test]
     fn file_changed_after_hashing_is_not_parsed() {

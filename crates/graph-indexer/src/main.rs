@@ -162,6 +162,7 @@ async fn run() -> Result<()> {
                 force_full: args.iter().any(|a| a == "--force-full"),
                 full_rebuild_threshold: Some(config.incremental.full_rebuild_threshold),
                 shadow_full_every: Some(config.incremental.shadow_full_every),
+                trust_mtime: config.incremental.trust_mtime,
                 scip: graph_indexer::pipeline::ScipOptions {
                     enabled: true,
                     tools_dir: tool_manager::expand_tools_dir(&config.semantic.tools_dir),

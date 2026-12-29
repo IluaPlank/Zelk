@@ -60,6 +60,9 @@ call_graph_nodes = 200
 [incremental]
 full_rebuild_threshold = 0.30
 shadow_full_every = 20
+# true — не перечитывать файл с прежними временем изменения и размером (быстрее, но правка
+# с сохранёнными временем и размером не будет замечена). По умолчанию хешируется каждый файл.
+trust_mtime = false
 
 [semantic]
 tools_dir = "%LOCALAPPDATA%/Zelk_mcp/tools"

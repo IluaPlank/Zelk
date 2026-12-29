@@ -282,6 +282,10 @@ pub struct McpSection {
 pub struct IncrementalSection {
     pub full_rebuild_threshold: f64,
     pub shadow_full_every: u32,
+    /// Не перечитывать файл с прежними временем изменения и размером. Быстрее, но правка,
+    /// сохранившая оба признака, останется незамеченной. По умолчанию хешируется каждый файл.
+    #[serde(default)]
+    pub trust_mtime: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
