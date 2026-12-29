@@ -284,7 +284,9 @@ pub async fn ensure_workspace(db_: &Database, root: &Path, display_name: Option<
 pub async fn ingest(db_: &Database, opts: &IngestOptions, progress: ProgressFn) -> Result<IngestReport> {
     let rules = register_catalogs(db_).await?;
     let ws = ensure_workspace(db_, &opts.root, opts.display_name.as_deref()).await?;
-    let lock_client = db_.writer().await?;
+    let mut lock_client = db_.writer().await?;
+    // Блокировки сеансовые: при раннем выходе или отмене соединение закрывается, а не уходит в пул с ними.
+    lock_client.taint();
     db::fail_stale_jobs(&**lock_client).await?;
     if !db::try_reserve_workspace(&**lock_client, ws.workspace_uid).await? {
         if let Some(other) = db::live_job(&**lock_client, ws.workspace_uid).await? {
@@ -366,11 +368,15 @@ pub async fn ingest(db_: &Database, opts: &IngestOptions, progress: ProgressFn) 
             report(&progress, "failed", 0, 0, message);
         }
     }
-    if let Some(slot) = build_slot {
-        db::release_build_slot(&**lock_client, overlay_slot, slot).await.ok();
+    let slot_released = match build_slot {
+        Some(slot) => db::release_build_slot(&**lock_client, overlay_slot, slot).await.is_ok(),
+        None => true,
+    };
+    let job_released = db::release_job_lock(&**lock_client, job).await.is_ok();
+    let reserve_released = db::release_workspace_reserve(&**lock_client, ws.workspace_uid).await.is_ok();
+    if slot_released && job_released && reserve_released {
+        lock_client.untaint();
     }
-    db::release_job_lock(&**lock_client, job).await.ok();
-    db::release_workspace_reserve(&**lock_client, ws.workspace_uid).await.ok();
     result
 }
 
