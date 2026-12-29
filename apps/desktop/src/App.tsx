@@ -36,11 +36,23 @@ const CHANGE = {
 function loadSettings() {
   const saved = JSON.parse(localStorage.getItem("zelk-settings") || "{}");
   return {
-    server: saved.server || "http://127.0.0.1:8765",
+    server: serverOrigin(saved.server || "") || "http://127.0.0.1:8765",
     token: "",
     showFixtures: saved.showFixtures === true,
     theme: saved.theme === "light" || saved.theme === "dark" ? saved.theme : "auto",
   };
+}
+
+// Адрес сервера как источник `схема://хост:порт`. Сессия хранится и отправляется только ему.
+function serverOrigin(text: string): string | null {
+  try {
+    const url = new URL(text.trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password || !url.hostname) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
 }
 
 function resolveTheme(choice, date = new Date()) {
@@ -122,7 +134,7 @@ export default function App() {
   const [online, setOnline] = useState(false);
   const ask = useAsk();
   const readyFor = useRef("");
-  const tokenLoaded = useRef(false);
+  const [serverDraft, setServerDraft] = useState(settings.server);
   const deletingLock = useRef(false);
   const deletingProjectLock = useRef(false);
   // Открытый сейчас проект: долгие запросы сверяются с ним, когда приходит ответ.
@@ -147,17 +159,9 @@ export default function App() {
       if (legacyToken) setSettings((current) => ({ ...current, token: legacyToken }));
       return;
     }
-    window.__TAURI_INTERNALS__.invoke("panel_token_get").then(async (stored) => {
-      const token = stored || "";
-      tokenLoaded.current = true;
-      if (token) setSettings((current) => ({ ...current, token }));
-    }).catch((error) => {
-      tokenLoaded.current = true;
-      showToast(`Сессия не прочитана: ${String(error && error.message || error)}`, false);
-    });
     if (!saved.server) {
       window.__TAURI_INTERNALS__.invoke("installed_server").then((server) => {
-        if (server) setSettings((current) => ({ ...current, server }));
+        if (server) switchServer(server);
       }).catch((error) => {
         showToast(`Адрес установленного сервера не прочитан: ${String(error && error.message || error)}`, false);
       });
@@ -237,6 +241,7 @@ export default function App() {
         if (body && body.status === 401) {
           setSignedIn(false);
           setSettings((current) => ({ ...current, token: "" }));
+          saveToken(settings.server, "");
         }
         return;
       }
@@ -256,15 +261,50 @@ export default function App() {
     localStorage.setItem("zelk-settings", JSON.stringify(rest));
   }, [settings]);
 
+  // Сессия читается из хранилища для того сервера, который сейчас выбран, и только ему отправляется.
   useEffect(() => {
-    if (!inDesktop() || !tokenLoaded.current) return;
-    const timer = setTimeout(() => {
-      window.__TAURI_INTERNALS__.invoke("panel_token_set", { token: settings.token }).catch((error) => {
-        showToast(`Сессия не сохранена: ${String(error && error.message || error)}`, false);
-      });
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [settings.token]);
+    setServerDraft(settings.server);
+    if (!inDesktop()) return;
+    const server = settings.server;
+    let live = true;
+    window.__TAURI_INTERNALS__.invoke("panel_token_get", { server }).then((stored) => {
+      if (live && stored) setSettings((current) => (current.server === server && !current.token ? { ...current, token: stored } : current));
+    }).catch((error) => {
+      if (live) showToast(`Сессия не прочитана: ${String(error && error.message || error)}`, false);
+    });
+    return () => {
+      live = false;
+    };
+  }, [settings.server]);
+
+  function saveToken(server: string, token: string) {
+    if (!inDesktop()) return;
+    window.__TAURI_INTERNALS__.invoke("panel_token_set", { server, token }).catch((error) => {
+      showToast(`Сессия не сохранена: ${String(error && error.message || error)}`, false);
+    });
+  }
+
+  // Смена адреса сбрасывает сессию до первого запроса к новому серверу.
+  function switchServer(text: string): string | null {
+    const server = serverOrigin(text);
+    if (!server) return null;
+    setSettings((current) => (current.server === server ? current : { ...current, server, token: "" }));
+    return server;
+  }
+
+  function applyServer() {
+    const server = switchServer(serverDraft);
+    if (!server) {
+      showToast("Адрес сервера: http:// или https:// и имя хоста.", false);
+      return;
+    }
+    if (server !== settings.server) {
+      setSignedIn(false);
+      setIsAdmin(false);
+      setWho("");
+      setProjects([]);
+    }
+  }
 
   useEffect(() => {
     const apply = () => {
@@ -649,8 +689,13 @@ export default function App() {
   async function enter(event) {
     event.preventDefault();
     setLoginError("");
+    const server = switchServer(serverDraft);
+    if (!server) {
+      setLoginError("Адрес сервера: http:// или https:// и имя хоста.");
+      return;
+    }
     try {
-      const response = await fetch(`${settings.server}/api/auth/login`, {
+      const response = await fetch(`${server}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ login: loginName.trim(), password: loginPassword }),
@@ -660,7 +705,8 @@ export default function App() {
         setLoginError(body.error || "Неверный логин или пароль.");
         return;
       }
-      setSettings((current) => ({ ...current, token: body.token }));
+      setSettings((current) => ({ ...current, server, token: body.token }));
+      saveToken(server, body.token);
       setWho(body.display_name || body.login);
       setIsAdmin(Boolean(body.is_admin));
       setSignedIn(true);
@@ -677,6 +723,7 @@ export default function App() {
       /* выход всё равно очищает сессию окна */
     }
     setSettings((current) => ({ ...current, token: "" }));
+    saveToken(settings.server, "");
     setSignedIn(false);
     setIsAdmin(false);
     setWho("");
@@ -691,7 +738,7 @@ export default function App() {
             <h1>Вход в Zelk</h1>
             {needsAdmin ? <p className="lead">Администратор ещё не создан. На машине сервера выполните Zelk-service create-admin.</p> : <p className="lead">Введите логин и пароль.</p>}
             <form onSubmit={enter} className="open">
-              <label>Адрес сервера<input value={settings.server} onChange={(event) => setSettings({ ...settings, server: event.target.value })} /></label>
+              <label>Адрес сервера<input value={serverDraft} onChange={(event) => setServerDraft(event.target.value)} /></label>
               <label>Логин<input value={loginName} onChange={(event) => setLoginName(event.target.value)} autoComplete="username" /></label>
               <label>Пароль<input type="password" value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} autoComplete="current-password" /></label>
               {loginError ? <p className="field-error">{loginError}</p> : null}
@@ -939,7 +986,8 @@ export default function App() {
             </div>
             <details className="extra">
               <summary>Для отладки</summary>
-              <label>Адрес сервера<input value={settings.server} onChange={(event) => setSettings({ ...settings, server: event.target.value })} /></label>
+              <label>Адрес сервера<input value={serverDraft} onChange={(event) => setServerDraft(event.target.value)} /></label>
+              <button type="button" className="quiet" disabled={serverOrigin(serverDraft) === settings.server} onClick={applyServer}>Сменить сервер</button>
               <label className="check"><input type="checkbox" checked={showFixtures} onChange={(event) => setSettings({ ...settings, showFixtures: event.target.checked })} /> Показывать служебные проекты</label>
               <button type="button" className="quiet" onClick={() => { refreshProjects(); api("/api/status").then(setStatus); }}>Проверить связь</button>
             </details>

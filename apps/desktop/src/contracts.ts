@@ -123,8 +123,8 @@ export interface DesktopCommands {
   ide_status: Record<string, never>;
   ide_set: { ide: IdeName; enabled: boolean };
   write_project_token: { root: string; token: string; projectId: string; mcpUrl: string; stacks: string[] };
-  panel_token_get: Record<string, never>;
-  panel_token_set: { token: string };
+  panel_token_get: { server: string };
+  panel_token_set: { server: string; token: string };
 }
 
 export function isApiError(body: unknown): body is ApiError {
