@@ -39,7 +39,7 @@ async fn migration_applies_once_and_name_lookup_uses_the_index() {
         again.is_empty(),
         "повторный старт не применяет миграции: {again:?}"
     );
-    bootstrap(&config, &schema, &admin).await.expect("повторный старт");
+    bootstrap(&config, schema, &admin).await.expect("повторный старт");
     for (function, newer) in [
         ("mcp_resolve_token(text)", "zelk_grant_allows"),
         ("mcp_symbol_descendants(bigint[])", "mcp_visible_versions"),
