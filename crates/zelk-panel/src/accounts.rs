@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use graph_db::Database;
@@ -35,20 +35,27 @@ impl Attempts {
         Self { hits: HashMap::new() }
     }
 
-    /// Пять неудач за пятнадцать минут блокируют следующую попытку.
-    pub fn blocked(&mut self, key: &str) -> bool {
+    /// Проверка пределов и учёт попытки одним шагом, до проверки пароля: параллельные
+    /// запросы не проскакивают мимо предела, пока идёт Argon2. Неудача остаётся учтённой.
+    pub fn begin(&mut self, keys: &[(&str, u32)]) -> bool {
         self.sweep();
-        self.hits.get(key).is_some_and(|(count, _)| *count >= 5)
+        if keys.iter().any(|(key, limit)| self.hits.get(*key).is_some_and(|(count, _)| count >= limit)) {
+            return false;
+        }
+        for (key, _) in keys {
+            let entry = self.hits.entry((*key).to_string()).or_insert((0, Instant::now()));
+            entry.0 += 1;
+            entry.1 = Instant::now();
+        }
+        true
     }
 
-    pub fn fail(&mut self, key: &str) {
-        let entry = self.hits.entry(key.to_string()).or_insert((0, Instant::now()));
-        entry.0 += 1;
-        entry.1 = Instant::now();
-    }
-
-    pub fn clear(&mut self, key: &str) {
-        self.hits.remove(key);
+    /// Верный пароль снимает счёт учётной записи и возвращает попытку адресу.
+    pub fn succeed(&mut self, account: &str, peer: &str) {
+        self.hits.remove(account);
+        if let Some(entry) = self.hits.get_mut(peer) {
+            entry.0 = entry.0.saturating_sub(1);
+        }
     }
 
     fn sweep(&mut self) {
@@ -92,14 +99,26 @@ pub struct LoginBody {
     pub password: String,
 }
 
-pub async fn login(State(app): State<Arc<App>>, headers: axum::http::HeaderMap, Json(body): Json<LoginBody>) -> Response {
+/// Неудач за пятнадцать минут: на учётную запись с любых адресов и на один адрес по всем учётным записям.
+pub const ACCOUNT_ATTEMPTS: u32 = 5;
+pub const PEER_ATTEMPTS: u32 = 20;
+
+/// Ключи ограничителя. Адрес — фактический собеседник TCP: `X-Forwarded-For` присылает сам клиент.
+pub fn attempt_keys(login: &str, peer: std::net::IpAddr) -> (String, String) {
+    (format!("login:{}", login.to_lowercase()), format!("peer:{peer}"))
+}
+
+pub async fn login(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    Json(body): Json<LoginBody>,
+) -> Response {
     let Some(db) = app.db.clone() else {
         return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error);
     };
     let login = body.login.trim().to_string();
-    let address = headers.get("x-forwarded-for").and_then(|value| value.to_str().ok()).unwrap_or("local");
-    let key = format!("{login}|{address}");
-    if app.attempts.lock().unwrap().blocked(&key) {
+    let (account_key, peer_key) = attempt_keys(&login, peer.ip());
+    if !app.attempts.lock().unwrap().begin(&[(&account_key, ACCOUNT_ATTEMPTS), (&peer_key, PEER_ATTEMPTS)]) {
         return denied(StatusCode::TOO_MANY_REQUESTS, "слишком много попыток, подождите");
     }
     let Ok(client) = db.writer().await else {
@@ -111,12 +130,10 @@ pub async fn login(State(app): State<Arc<App>>, headers: axum::http::HeaderMap, 
     let password = body.password.clone();
     let accepted = tokio::task::spawn_blocking(move || graph_config::verify_secret(&password, &hash)).await.unwrap_or(false);
     let Some(stored_hash) = stored else {
-        app.attempts.lock().unwrap().fail(&key);
         let _ = accepted;
         return denied(StatusCode::UNAUTHORIZED, "неверный логин или пароль");
     };
     if !accepted || stored_hash.is_empty() {
-        app.attempts.lock().unwrap().fail(&key);
         return denied(StatusCode::UNAUTHORIZED, "неверный логин или пароль");
     }
     let Some(account) = graph_db::users::by_login(&**client, &login).await.ok().flatten() else {
@@ -131,14 +148,14 @@ pub async fn login(State(app): State<Arc<App>>, headers: axum::http::HeaderMap, 
         return denied(StatusCode::SERVICE_UNAVAILABLE, "сессия не создана");
     }
     let _ = graph_db::users::touch_login(&**client, &login).await;
-    app.attempts.lock().unwrap().clear(&key);
+    app.attempts.lock().unwrap().succeed(&account_key, &peer_key);
     let mut response = Json(json!({
         "token": token,
         "login": account.login,
         "display_name": account.display_name,
         "is_admin": account.is_admin,
     })).into_response();
-    if let Ok(cookie) = format!("zelk_session={token}; HttpOnly; Path=/; Max-Age={}", SESSION_HOURS * 3600).parse() {
+    if let Ok(cookie) = crate::session_cookie(&app, &token, (SESSION_HOURS * 3600) as u32).parse() {
         response.headers_mut().insert(axum::http::header::SET_COOKIE, cookie);
     }
     response
@@ -151,7 +168,7 @@ pub async fn logout(State(app): State<Arc<App>>, headers: axum::http::HeaderMap)
         }
     }
     let mut response = Json(json!({"ok": true})).into_response();
-    if let Ok(cookie) = "zelk_session=; HttpOnly; Path=/; Max-Age=0".parse() {
+    if let Ok(cookie) = crate::session_cookie(&app, "", 0).parse() {
         response.headers_mut().insert(axum::http::header::SET_COOKIE, cookie);
     }
     response

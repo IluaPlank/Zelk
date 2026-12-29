@@ -353,8 +353,13 @@ pub(crate) fn cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Optio
     raw.split(';').filter_map(|part| part.trim().split_once('=')).find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
 }
 
-fn session_cookie(app: &App, value: &str, max_age: u32) -> String {
-    let secure = if graph_config::listen_requires_tls(&app.bind) { "; Secure" } else { "" };
+/// Единственный источник `Set-Cookie` сессии: вход и выход в окне и на странице проверки.
+pub(crate) fn session_cookie(app: &App, value: &str, max_age: u32) -> String {
+    cookie_text(graph_config::listen_requires_tls(&app.bind), value, max_age)
+}
+
+fn cookie_text(secure: bool, value: &str, max_age: u32) -> String {
+    let secure = if secure { "; Secure" } else { "" };
     format!("{SESSION_COOKIE}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}")
 }
 
@@ -431,9 +436,13 @@ struct LoginForm {
 }
 
 /// Проверяет логин и пароль и выдаёт cookie сессии для страницы проверки.
-async fn login(State(app): State<Arc<App>>, headers: axum::http::HeaderMap, Form(form): Form<LoginForm>) -> Response {
+async fn login(
+    State(app): State<Arc<App>>,
+    peer: axum::extract::ConnectInfo<SocketAddr>,
+    Form(form): Form<LoginForm>,
+) -> Response {
     let body = accounts::LoginBody { login: form.login, password: form.password };
-    let response = accounts::login(State(app), headers, Json(body)).await;
+    let response = accounts::login(State(app), peer, Json(body)).await;
     if response.status() == StatusCode::OK {
         let cookie = response.headers().get(header::SET_COOKIE).cloned();
         let mut redirect = Redirect::to("/").into_response();
@@ -1495,6 +1504,38 @@ mod tests {
         assert_eq!(config["trust_build"], json!(false));
         assert_eq!(config["semantic"]["python"], "D:\\venv\\python.exe");
         assert_eq!(config["semantic"]["use"]["python"], json!(true));
+    }
+
+    #[test]
+    fn login_and_logout_cookies_carry_the_protection_flags() {
+        assert_eq!(super::cookie_text(false, "abc", 43200), "zelk_session=abc; Path=/; HttpOnly; SameSite=Strict; Max-Age=43200");
+        assert_eq!(super::cookie_text(true, "", 0), "zelk_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure");
+    }
+
+    #[test]
+    fn login_limit_counts_the_account_and_the_peer_apart() {
+        use crate::accounts::{ACCOUNT_ATTEMPTS, Attempts, PEER_ATTEMPTS, attempt_keys};
+        let mut attempts = Attempts::new();
+        let one: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let other: std::net::IpAddr = "10.0.0.2".parse().unwrap();
+        let (admin, peer) = attempt_keys("Admin", one);
+        for _ in 0..ACCOUNT_ATTEMPTS {
+            assert!(attempts.begin(&[(&admin, ACCOUNT_ATTEMPTS), (&peer, PEER_ATTEMPTS)]));
+        }
+        assert!(!attempts.begin(&[(&admin, ACCOUNT_ATTEMPTS), (&peer, PEER_ATTEMPTS)]), "учётная запись исчерпана");
+        let (same_admin, other_peer) = attempt_keys("admin", other);
+        assert_eq!(same_admin, admin);
+        assert!(!attempts.begin(&[(&same_admin, ACCOUNT_ATTEMPTS), (&other_peer, PEER_ATTEMPTS)]), "другой адрес не обходит предел учётной записи");
+        let mut spent = ACCOUNT_ATTEMPTS;
+        let mut index = 0;
+        while spent < PEER_ATTEMPTS {
+            let (user, _) = attempt_keys(&format!("user{index}"), one);
+            assert!(attempts.begin(&[(&user, ACCOUNT_ATTEMPTS), (&peer, PEER_ATTEMPTS)]));
+            spent += 1;
+            index += 1;
+        }
+        let (fresh, _) = attempt_keys("fresh", one);
+        assert!(!attempts.begin(&[(&fresh, ACCOUNT_ATTEMPTS), (&peer, PEER_ATTEMPTS)]), "адрес исчерпан по всем учётным записям");
     }
 
     async fn access_seen(uri: &str, method: axum::http::Method) -> String {
