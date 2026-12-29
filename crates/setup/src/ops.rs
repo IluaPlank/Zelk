@@ -101,7 +101,8 @@ fn filled(value: String, fallback: String) -> String {
 }
 
 /// Ответы мастера Windows. Файлы программы уже лежат в папке, сюда пишутся только настройки.
-pub fn apply_answers(path: &Path) -> Result<(), String> {
+/// `Some` — предупреждение, которое надо показать человеку: установка прошла.
+pub fn apply_answers(path: &Path) -> Result<Option<String>, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let text = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8(bytes[3..].to_vec()).map_err(|e| e.to_string())?
@@ -147,7 +148,7 @@ pub fn apply_answers(path: &Path) -> Result<(), String> {
     let resolved = form.resolve(lang)?;
     form.admin_user = resolved.admin_user.clone();
     if resolved.kit == Kit::Client {
-        return write_client(lang, &resolved);
+        return write_client(lang, &resolved).map(|_| None);
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async {
@@ -165,30 +166,37 @@ pub fn apply_answers(path: &Path) -> Result<(), String> {
     };
     std::fs::create_dir_all(&memo).map_err(|e| e.to_string())?;
     let card = Path::new(&memo).join("Zelk-пароли.txt");
-    std::fs::write(&card, model::password_card(&form)).map_err(|e| e.to_string())?;
+    std::fs::write(&card, model::password_card(&form, false)).map_err(|e| e.to_string())?;
     crate::reinstall::restrict_owner(&card);
-    if !form.admin_account_password.trim().is_empty() {
-        rt.block_on(async {
-            start_all(lang, Path::new(&form.install_dir)).await?;
-            create_admin(Path::new(&form.install_dir), &form.admin_login, "Администратор", &form.admin_account_password).await
-        })?;
+    if form.admin_account_password.trim().is_empty() {
+        return Ok(None);
     }
-    Ok(())
+    let created = rt.block_on(async {
+        start_all(lang, Path::new(&form.install_dir)).await?;
+        create_admin(Path::new(&form.install_dir), &form.admin_login, "Администратор", &form.admin_account_password).await
+    })?;
+    if created {
+        return Ok(None);
+    }
+    std::fs::write(&card, model::password_card(&form, true)).map_err(|e| e.to_string())?;
+    Ok(Some(model::admin_kept_note(&form.admin_login)))
 }
 
-pub async fn create_admin(dir: &Path, login: &str, display_name: &str, password: &str) -> Result<(), String> {
+/// `false` — администратор в базе уже был, его пароль не тронут.
+pub async fn create_admin(dir: &Path, login: &str, display_name: &str, password: &str) -> Result<bool, String> {
     let hash = graph_config::hash_secret(password)?;
     let config = load_config(dir)?;
     let endpoint = config.database.active();
-    let client = graph_db::connect(&endpoint.host, endpoint.port, &endpoint.db_name, &endpoint.indexer_user, &endpoint.indexer_password)
+    let mut client = graph_db::connect(&endpoint.host, endpoint.port, &endpoint.db_name, &endpoint.indexer_user, &endpoint.indexer_password)
         .await
         .map_err(|err| err.to_string())?;
     if graph_db::users::admin_count(&client).await.map_err(|err| err.to_string())? > 0 {
-        return Ok(());
+        return Ok(false);
     }
-    graph_db::users::create_first_admin(&client, login.trim(), display_name, &hash)
+    graph_db::users::create_first_admin(&mut client, login.trim(), display_name, &hash)
         .await
-        .map_err(|err| err.public_text().unwrap_or("администратор не создан").to_string())
+        .map_err(|err| err.public_text().unwrap_or("администратор не создан").to_string())?;
+    Ok(true)
 }
 
 pub async fn reset_admin_password(dir: &Path, login: &str, password: &str) -> Result<(), String> {
@@ -229,6 +237,7 @@ pub async fn start_database(lang: i18n::Lang, dir: &Path) -> Result<(), String> 
     let config = load_config(dir)?;
     let endpoint = config.database.active().clone();
     if config.database.deployment_mode == graph_config::DeploymentMode::Docker {
+        crate::reinstall::ensure_volume(&crate::reinstall::volume_or_default(&endpoint.volume)).await?;
         compose(lang, dir, &["up", "-d"]).await.map_err(|e| i18n::tf(lang, "setup.container-start", &[("error", fv(e))]))?;
     }
     wait_tcp(&endpoint.host, endpoint.port, 180).await.map_err(|_| {
@@ -275,7 +284,7 @@ pub async fn status(dir: &Path) -> Result<String, String> {
     let mut lines = Vec::new();
     if config.database.deployment_mode == graph_config::DeploymentMode::Docker {
         let container = tokio::process::Command::new("docker")
-            .args(["inspect", "-f", "{{.State.Status}}", "code-graph-postgres"])
+            .args(["inspect", "-f", "{{.State.Status}}", &crate::reinstall::container_name()])
             .output()
             .await;
         let state = match container {
@@ -333,15 +342,17 @@ pub async fn stop_database(lang: i18n::Lang, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Останавливает сервер, удаляет контейнер Zelk и его том, затем создаёт контейнер заново.
-/// Пароль из файла применяется, потому что каталог данных пустой. Чужой PostgreSQL не трогается.
+/// Останавливает сервер, удаляет контейнер Zelk и текущий том из `config.toml`, затем создаёт контейнер заново.
+/// Пароль из файла применяется, потому что каталог данных пустой. Чужой PostgreSQL и прежние тома
+/// (оставленные после смены версии) не трогаются.
 pub async fn recreate_database(lang: i18n::Lang, dir: &Path) -> Result<String, String> {
     let config = load_config(dir)?;
     if config.database.deployment_mode != graph_config::DeploymentMode::Docker {
         return Err(i18n::t(lang, "setup.stop-native"));
     }
     stop_panel(dir).await?;
-    compose(lang, dir, &["down", "-v"]).await.map_err(|e| i18n::tf(lang, "setup.container-remove", &[("error", fv(e))]))?;
+    compose(lang, dir, &["down"]).await.map_err(|e| i18n::tf(lang, "setup.container-remove", &[("error", fv(e))]))?;
+    crate::reinstall::wipe_volume(&crate::reinstall::volume_or_default(&config.database.docker.volume)).await?;
     start_all(lang, dir).await
 }
 
@@ -595,7 +606,8 @@ pub async fn reset_db_password(lang: i18n::Lang, dir: &Path, password: &str) -> 
         return Err(i18n::t(lang, "setup.stop-native"));
     }
     let user = graph_db::admin_credentials(dir).map(|admin| admin.user).unwrap_or_else(|_| "postgres".into());
-    crate::reinstall::ensure_container(dir, &config.database.docker.image_tag, config.database.docker.port).await?;
+    let volume = crate::reinstall::volume_or_default(&config.database.docker.volume);
+    crate::reinstall::ensure_container(dir, &config.database.docker.image_tag, config.database.docker.port, &volume).await?;
     crate::reinstall::reset_role_password(&user, password).await?;
     crate::reinstall::write_env_password(dir, &user, password)?;
     let endpoint = config.database.active();
@@ -620,126 +632,122 @@ pub async fn upgrade_db(lang: i18n::Lang, dir: &Path, tag: &str) -> Result<Strin
     if to < 15 {
         return Err("нужна версия PostgreSQL не ниже 15".into());
     }
+    let admin = admin_from(lang, dir)?;
+    let old_volume = crate::reinstall::volume_or_default(&config.database.docker.volume);
     stop_panel(dir).await?;
-    if from == to {
+    let anonymous = crate::reinstall::anonymous_data_volume(&old_volume).await?;
+    if from == to && anonymous.is_none() {
         config.database.docker.image_tag = tag.to_string();
-        crate::reinstall::backup_file(&dir.join("config.toml"))?;
-        std::fs::write(dir.join("config.toml"), config.to_toml().map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
-        rewrite_compose_tag(dir, tag)?;
-        compose(lang, dir, &["up", "-d"]).await?;
+        save_config(dir, &config)?;
+        crate::reinstall::backup_file(&dir.join("docker-compose.yml"))?;
+        write_compose(dir, &config, &admin.user)?;
         start_all(lang, dir).await?;
         return Ok(format!("минорная смена {current} → {tag}, копия не нужна"));
     }
+    let container = crate::reinstall::container_name();
+    let db_name = config.database.docker.db_name.clone();
+    let before = count_projects(&container, &admin.user, &db_name).await?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let backup_dir = dir.join("backups").join(format!("upgrade-{stamp}"));
     std::fs::create_dir_all(&backup_dir).map_err(|err| err.to_string())?;
     let dump = backup_dir.join("code_graph.dump");
-    let admin = admin_from(lang, dir)?;
-    let dump_out = tokio::process::Command::new("docker")
-        .args(["exec", "code-graph-postgres", "pg_dump", "-U", &admin.user, "-Fc", "-f", "/tmp/code_graph.dump", &config.database.docker.db_name])
-        .output()
-        .await
-        .map_err(|err| err.to_string())?;
-    if !dump_out.status.success() {
-        return Err(String::from_utf8_lossy(&dump_out.stderr).trim().to_string());
-    }
-    let copy = tokio::process::Command::new("docker")
-        .args(["cp", "code-graph-postgres:/tmp/code_graph.dump", &dump.display().to_string()])
-        .output()
-        .await
-        .map_err(|err| err.to_string())?;
-    if !copy.status.success() {
-        return Err(String::from_utf8_lossy(&copy.stderr).trim().to_string());
-    }
+    docker_checked(&["exec", &container, "pg_dump", "-U", &admin.user, "-Fc", "-f", "/tmp/code_graph.dump", &db_name]).await?;
+    docker_checked(&["cp", &format!("{container}:/tmp/code_graph.dump"), &dump.display().to_string()]).await?;
     let size = std::fs::metadata(&dump).map(|meta| meta.len()).unwrap_or(0);
     if size < 100 {
         return Err("копия базы пустая, обновление остановлено".into());
     }
-    let old_volume = crate::reinstall::VOLUME_NAME;
-    let new_volume = format!("{old_volume}_{to}");
-    let _ = tokio::process::Command::new("docker").args(["volume", "create", &new_volume]).output().await;
+    let mut new_volume = format!("{}_{to}", crate::reinstall::default_volume());
+    if new_volume == old_volume || crate::reinstall::volume_exists(&new_volume).await {
+        new_volume = format!("{new_volume}_{stamp}");
+    }
+    crate::reinstall::ensure_volume(&new_volume).await?;
     compose(lang, dir, &["stop"]).await?;
+    let config_text = std::fs::read(dir.join("config.toml")).map_err(|err| err.to_string())?;
+    let compose_text = std::fs::read(dir.join("docker-compose.yml")).map_err(|err| err.to_string())?;
     crate::reinstall::backup_file(&dir.join("docker-compose.yml"))?;
-    rewrite_compose_tag(dir, tag)?;
-    rewrite_compose_volume(dir, &new_volume)?;
     config.database.docker.image_tag = tag.to_string();
-    crate::reinstall::backup_file(&dir.join("config.toml"))?;
-    std::fs::write(dir.join("config.toml"), config.to_toml().map_err(|err| err.to_string())?).map_err(|err| err.to_string())?;
-    if let Err(err) = async {
+    config.database.docker.volume = new_volume.clone();
+    save_config(dir, &config)?;
+    write_compose(dir, &config, &admin.user)?;
+    let endpoint = config.database.docker.clone();
+    let outcome = async {
         compose(lang, dir, &["up", "-d"]).await?;
+        crate::reinstall::wait_ready().await?;
+        let client = connect_ready(lang, &endpoint.host, endpoint.port, &db_name, &admin.user, &admin.password, None).await?;
+        graph_db::ensure_roles(&client).await.map_err(|err| err.to_string())?;
+        drop(client);
+        docker_checked(&["cp", &dump.display().to_string(), &format!("{container}:/tmp/code_graph.dump")]).await?;
+        docker_checked(&[
+            "exec", &container, "pg_restore", "-U", &admin.user, "-d", &db_name, "--exit-on-error", "--single-transaction",
+            "/tmp/code_graph.dump",
+        ])
+        .await?;
+        start_database(lang, dir).await?;
+        let after = count_projects(&container, &admin.user, &db_name).await?;
+        if after != before {
+            return Err(format!("после переноса не совпало число проектов и версий: было {before}, стало {after}"));
+        }
         start_all(lang, dir).await?;
-        let restore = tokio::process::Command::new("docker")
-            .args(["cp", &dump.display().to_string(), "code-graph-postgres:/tmp/code_graph.dump"])
-            .output()
-            .await
-            .map_err(|err| err.to_string())?;
-        if !restore.status.success() {
-            return Err(String::from_utf8_lossy(&restore.stderr).trim().to_string());
-        }
-        let restored = tokio::process::Command::new("docker")
-            .args(["exec", "code-graph-postgres", "pg_restore", "-U", &admin.user, "-d", &config.database.docker.db_name, "--clean", "--if-exists", "/tmp/code_graph.dump"])
-            .output()
-            .await
-            .map_err(|err| err.to_string())?;
-        if !restored.status.success() {
-            let text = String::from_utf8_lossy(&restored.stderr);
-            if !text.to_lowercase().contains("warning") {
-                return Err(text.trim().to_string());
-            }
-        }
         Ok::<(), String>(())
     }
-    .await
-    {
-        let compose_bak = dir.join("docker-compose.yml.bak");
-        if compose_bak.is_file() {
-            let _ = std::fs::copy(&compose_bak, dir.join("docker-compose.yml"));
-        } else {
-            rewrite_compose_tag(dir, &current)?;
-            rewrite_compose_volume(dir, "code_graph_pgdata")?;
-        }
-        config.database.docker.image_tag = current;
-        let _ = std::fs::write(dir.join("config.toml"), config.to_toml().unwrap_or_default());
-        let _ = compose(lang, dir, &["up", "-d"]).await;
+    .await;
+    if let Err(err) = outcome {
+        let _ = compose(lang, dir, &["stop"]).await;
+        let _ = std::fs::write(dir.join("config.toml"), &config_text);
+        let _ = std::fs::write(dir.join("docker-compose.yml"), &compose_text);
         let _ = start_all(lang, dir).await;
-        return Err(format!("обновление не удалось, оставлен прежний том: {err}"));
+        let kept = match &anonymous {
+            Some(name) => format!("прежние данные: анонимный том {name}"),
+            None => format!("оставлен прежний том {old_volume}"),
+        };
+        return Err(format!(
+            "обновление не удалось, {kept}; копия базы: {}. Новый том {new_volume} можно удалить командой docker volume rm {new_volume}: {err}",
+            dump.display()
+        ));
     }
+    let old = anonymous.unwrap_or(old_volume);
     Ok(format!(
-        "база перенесена на {tag}. Копия: {}. Старый том {old_volume} сохранён; удалить его можно командой docker volume rm {old_volume}",
+        "база перенесена на {tag}, том {new_volume}. Копия: {}. Старый том {old} сохранён; удалить его можно командой docker volume rm {old}",
         dump.display()
     ))
 }
 
-fn rewrite_compose_tag(dir: &Path, tag: &str) -> Result<(), String> {
-    let path = dir.join("docker-compose.yml");
-    let text = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
-    let mut out = String::new();
-    for line in text.lines() {
-        if line.trim_start().starts_with("image: postgres:") {
-            out.push_str(&format!("    image: postgres:{tag}\n"));
-        } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    std::fs::write(path, out).map_err(|err| err.to_string())
+fn save_config(dir: &Path, config: &Config) -> Result<(), String> {
+    crate::reinstall::backup_file(&dir.join("config.toml"))?;
+    std::fs::write(dir.join("config.toml"), config.to_toml().map_err(|err| err.to_string())?).map_err(|err| err.to_string())
 }
 
-fn rewrite_compose_volume(dir: &Path, volume: &str) -> Result<(), String> {
-    let path = dir.join("docker-compose.yml");
-    let text = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
-    let mut replaced = text.replace("code_graph_pgdata:/var/lib/postgresql", &format!("{volume}:/var/lib/postgresql"));
-    if !replaced.contains(&format!("name: {volume}")) {
-        replaced = replaced.replace(
-            "volumes:\n  code_graph_pgdata:",
-            &format!("volumes:\n  {volume}:\n    external: true\n    name: {volume}\n  code_graph_pgdata:"),
-        );
+/// Compose целиком из настроек: тег, том и путь данных всегда согласованы друг с другом.
+fn write_compose(dir: &Path, config: &Config, admin_user: &str) -> Result<(), String> {
+    let docker = &config.database.docker;
+    let volume = crate::reinstall::volume_or_default(&docker.volume);
+    let text = model::compose_text(&docker.image_tag, admin_user, &docker.db_name, docker.port, &volume);
+    std::fs::write(dir.join("docker-compose.yml"), text).map_err(|err| err.to_string())
+}
+
+/// Проекты и версии графа: сверка до и после переноса базы.
+async fn count_projects(container: &str, user: &str, db: &str) -> Result<String, String> {
+    let output = docker_checked(&[
+        "exec", container, "psql", "-U", user, "-d", db, "-v", "ON_ERROR_STOP=1", "-Atc", graph_db::PROJECT_COUNT_SQL.trim(),
+    ])
+    .await?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+async fn docker_checked(args: &[&str]) -> Result<std::process::Output, String> {
+    let output = tokio::process::Command::new("docker").args(args).output().await.map_err(|err| format!("docker не запустился: {err}"))?;
+    if output.status.success() {
+        Ok(output)
+    } else {
+        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        Err(format!("docker {}: {}", args.first().copied().unwrap_or(""), text.trim()))
     }
-    std::fs::write(path, replaced).map_err(|err| err.to_string())
 }
 
 async fn compose(lang: i18n::Lang, dir: &Path, action: &[&str]) -> Result<std::process::Output, String> {
-    let mut args = vec!["compose", "-p", "code-graph"];
+    let project = crate::reinstall::compose_project();
+    let mut args = vec!["compose", "-p", project.as_str()];
     args.extend_from_slice(action);
     run(lang, dir, "docker", &args).await
 }

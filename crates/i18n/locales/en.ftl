@@ -631,7 +631,8 @@ mcp-err-db = database is unavailable
 mcp-err-token = token was not found, was revoked, or has expired
 mcp-err-scope = the token does not have the graph:read right
 mcp-err-project-mismatch = x-project-id does not match the token
-mcp-err-session = MCP session belongs to another project
+mcp-err-session = MCP session belongs to another project or token
+mcp-err-duplicate-id = a call with this request id is still running
 
 mcp-cursor-stale = cursor_stale: a new version was published between pages. Repeat the request without cursor.
 mcp-cursor-mismatch = cursor_mismatch: the cursor is from another request. Repeat without cursor.

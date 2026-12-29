@@ -3,7 +3,6 @@
 //! 3) правила из GUI (`workspaces.config_json -> ignore_patterns`).
 
 use anyhow::{Context, Result, bail};
-use zelk_server::source::SourceProvider;
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::path::{Path, PathBuf};
@@ -11,23 +10,6 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 pub const IGNORE_FILE: &str = ".mcpgraphignore";
-
-const SYSTEM_DIRS: &[&str] = &[
-    ".git", ".svn", ".hg", ".cursor", ".claude", ".vscode", ".idea", "node_modules", "__pycache__", ".venv", "venv",
-    ".mypy_cache", ".pytest_cache", ".tox", "obj", "target",
-];
-
-const ALLOWED_EXTENSIONS: &[&str] = &[
-    // 1С
-    "bsl", "os", "xml", "mdo", "form", "dcs", "rights", "mxlx", "json",
-    // Python, Go, C#, Rust, Java
-    "py", "pyi", "go", "cs", "csproj", "sln", "rs", "java", "feature",
-];
-
-const ALLOWED_NAMES: &[&str] = &[
-    "pyproject.toml", "go.mod", "go.sum", "Directory.Build.props", "Cargo.toml", "Cargo.lock", "pom.xml",
-    "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
-];
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
@@ -107,10 +89,7 @@ impl Filters {
 
     /// Причина исключения пути (относительного, через `/`) или `None`.
     pub fn check(&self, rel: &str, is_dir: bool) -> Option<SkipReason> {
-        let segments: Vec<&str> = rel.split('/').collect();
-        if segments.iter().any(|s| SYSTEM_DIRS.contains(s))
-            || segments.windows(2).any(|w| w[0] == "bin" && matches!(w[1], "Debug" | "Release"))
-        {
+        if local_search::system_path(rel) {
             return Some(SkipReason::SystemDir);
         }
         let path = Path::new(rel);
@@ -127,22 +106,8 @@ impl Filters {
     }
 }
 
-/// Уровень 1: белый список по имени и расширению.
-pub fn allowed_file(rel: &str) -> bool {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    if name == IGNORE_FILE {
-        return false;
-    }
-    if ALLOWED_NAMES.contains(&name) || (name.starts_with("requirements") && name.ends_with(".txt")) {
-        return true;
-    }
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    if ext == "bin" {
-        // Двоичные макеты регистрируются только как узлы макетов/форм.
-        return rel.split('/').any(|s| s == "Templates" || s == "Forms");
-    }
-    ALLOWED_EXTENSIONS.contains(&ext.as_str())
-}
+/// Уровень 1: белый список по имени и расширению, общий с буквальным поиском.
+pub use local_search::allowed_file;
 
 pub fn relative(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
@@ -216,35 +181,6 @@ pub fn scan(root: &Path, opts: &ScanOptions) -> Result<ScanReport> {
             report.skipped_samples.insert(0, (dir, reason));
         }
     }
-    Ok(report)
-}
-
-/// Тот же отбор, что у `scan`, но список файлов приходит из каталога-источника.
-pub fn scan_from_directory(root: &Path, opts: &ScanOptions) -> Result<ScanReport> {
-    let listed = zelk_server::DirectorySource { root: root.to_path_buf() }
-        .files()
-        .map_err(|err| anyhow::anyhow!(err))?;
-    let filters = Filters::new(root, opts)?;
-    let mut report = ScanReport::default();
-    for abs in listed {
-        let Some(rel) = relative(root, &abs) else { continue };
-        if let Some(reason) = filters.check(&rel, false) {
-            match reason {
-                SkipReason::Allowlist | SkipReason::SystemDir => report.skipped_allowlist += 1,
-                SkipReason::IgnoreFile => report.skipped_ignore_file += 1,
-                SkipReason::GuiRule => report.skipped_gui += 1,
-            }
-            continue;
-        }
-        let meta = std::fs::metadata(&abs)?;
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos() as i64);
-        report.files.push(ScannedFile { rel, abs, size: meta.len(), mtime_ns });
-    }
-    report.files.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(report)
 }
 
@@ -372,15 +308,57 @@ mod tests {
         assert_eq!(f.check("CommonModules/Продажи/Ext/Module.bsl", false), None);
     }
 
+    fn temp_root(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("zelk-scan-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("root")).unwrap();
+        base
+    }
+
+    /// Закрытый каталог внутри исключённого не читается вовсе и не останавливает сканирование.
     #[test]
-    fn directory_source_matches_the_walker_on_fixtures() {
-        for name in ["python_small", "onec_small"] {
-            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures").join(name);
-            let walked = scan(&root, &ScanOptions::default()).unwrap();
-            let listed = scan_from_directory(&root, &ScanOptions::default()).unwrap();
-            let left: Vec<_> = walked.files.iter().map(|file| file.rel.clone()).collect();
-            let right: Vec<_> = listed.files.iter().map(|file| file.rel.clone()).collect();
-            assert_eq!(left, right, "{name}");
+    fn excluded_directories_are_pruned_before_they_are_read() {
+        let base = temp_root("pruned");
+        let root = base.join("root");
+        std::fs::write(root.join("own.py"), "x = 1\n").unwrap();
+        let locked = root.join("node_modules").join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("inner.py"), "y = 2\n").unwrap();
+        #[cfg(windows)]
+        let denied = std::process::Command::new("icacls").arg(&locked).args(["/deny", "*S-1-1-0:(OI)(CI)(RX)"]).output().unwrap().status.success();
+        #[cfg(unix)]
+        let denied = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).is_ok()
+        };
+        assert!(denied, "не удалось закрыть каталог для проверки");
+        let report = scan(&root, &ScanOptions::default());
+        #[cfg(windows)]
+        let _ = std::process::Command::new("icacls").arg(&locked).args(["/remove:d", "*S-1-1-0"]).output();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
         }
+        let files: Vec<_> = report.unwrap().files.into_iter().map(|file| file.rel).collect();
+        assert_eq!(files, vec!["own.py".to_string()]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junctions_outside_the_root_are_not_followed() {
+        let base = temp_root("junction");
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("own.py"), "x = 1\n").unwrap();
+        std::fs::write(outside.join("secret.py"), "y = 2\n").unwrap();
+        let made = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(root.join("linked_dir")).arg(&outside).output().unwrap();
+        assert!(made.status.success());
+        let files: Vec<_> = scan(&root, &ScanOptions::default()).unwrap().files.into_iter().map(|file| file.rel).collect();
+        assert_eq!(files, vec!["own.py".to_string()]);
+        let _ = std::fs::remove_dir(root.join("linked_dir"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

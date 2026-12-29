@@ -119,6 +119,29 @@ pub fn project_root() -> Result<PathBuf, Error> {
     Err(Error::ProjectRoot)
 }
 
+/// Базовая схема из репозитория, для тестов на отдельной базе.
+pub const BASELINE_SQL: &str = include_str!("../../../schema.sql");
+
+/// Каталог тестовой базы для интеграционных тестов: только явно заданный `ZELK_TEST_ROOT`
+/// с `config.toml` и `.env`. Рабочий `config.toml` рядом с исходниками тесты не берут:
+/// они сами вызывают `bootstrap`. Без переменной тест пропускается с пометкой, а в CI
+/// (задан `CI`) падает: зелёный прогон без базы не выдаётся за проверку базы.
+/// Когда база задана, её недоступность — провал теста, а не пропуск.
+pub fn test_root() -> Option<PathBuf> {
+    match std::env::var_os("ZELK_TEST_ROOT") {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            assert!(dir.join("config.toml").is_file(), "ZELK_TEST_ROOT={}: нет config.toml тестовой базы", dir.display());
+            Some(dir)
+        }
+        None if std::env::var_os("CI").is_some() => panic!("в CI тестам базы нужен ZELK_TEST_ROOT с config.toml и .env тестовой базы"),
+        None => {
+            eprintln!("ПРОПУСК: ZELK_TEST_ROOT не задан, тест базы не выполнялся");
+            None
+        }
+    }
+}
+
 pub fn admin_credentials(root: &Path) -> Result<AdminCredentials, Error> {
     let dotenv = std::fs::read_to_string(root.join(".env")).unwrap_or_default();
     let user = std::env::var("POSTGRES_USER")
@@ -151,6 +174,30 @@ fn dotenv_value(text: &str, key: &str) -> Option<String> {
 pub struct Database {
     writer_pool: Pool,
     reader_pool: Pool,
+    canceller: Canceller,
+}
+
+/// Отмена запроса идёт отдельным соединением и требует того же TLS, что и пул.
+#[derive(Clone)]
+pub struct Canceller {
+    tls: Option<MakeTlsConnector>,
+}
+
+impl Canceller {
+    fn for_endpoint(endpoint: &DbEndpoint) -> Result<Self, Error> {
+        if graph_config::host_is_loopback(&endpoint.host) {
+            return Ok(Self { tls: None });
+        }
+        Ok(Self { tls: Some(tls_connector(&endpoint.host, ssl_root(endpoint))?) })
+    }
+
+    pub async fn cancel(&self, token: tokio_postgres::CancelToken) -> Result<(), Error> {
+        match &self.tls {
+            Some(tls) => token.cancel_query(tls.clone()).await?,
+            None => token.cancel_query(NoTls).await?,
+        }
+        Ok(())
+    }
 }
 
 pub struct DbConn {
@@ -210,6 +257,7 @@ impl Database {
         let db = Self {
             writer_pool,
             reader_pool,
+            canceller: Canceller::for_endpoint(endpoint)?,
         };
         db.server_version_num().await?;
         Ok(db)
@@ -221,6 +269,10 @@ impl Database {
 
     pub async fn reader(&self) -> Result<DbConn, Error> {
         Ok(DbConn::new(self.reader_pool.get().await?))
+    }
+
+    pub fn canceller(&self) -> Canceller {
+        self.canceller.clone()
     }
 
     /// Раз в полминуты закрывает свободные соединения, которые простояли дольше минуты.
@@ -251,7 +303,8 @@ impl Database {
     }
 }
 
-/// Проверяет версию сервера, накатывает `schema.sql` и задаёт пароли ролей из конфигурации.
+/// Проверяет версию сервера, накатывает `schema.sql` на новую базу, применяет миграции
+/// и задаёт пароли ролей из конфигурации.
 pub async fn bootstrap(
     config: &Config,
     schema_sql: &str,
@@ -269,19 +322,34 @@ pub async fn bootstrap(
     .await?;
     let version = read_server_version_num(&client).await?;
     ensure_min_version(version)?;
-    client.batch_execute(schema_sql).await?;
-    match project_root() {
-        Ok(root) => {
-            migrations::apply_pending(&client, &root).await?;
+    migrations::lock(&client).await?;
+    let migrated = async {
+        if migrations::baseline_needed(&client).await? {
+            client.batch_execute(schema_sql).await?;
         }
-        // Встроенные миграции обязательны, даже если рядом нет каталога проекта.
-        Err(_) => {
-            migrations::apply_embedded(&client).await?;
+        match project_root() {
+            Ok(root) => migrations::apply_pending(&client, &root).await,
+            // Встроенные миграции обязательны, даже если рядом нет каталога проекта.
+            Err(_) => migrations::apply_embedded(&client).await,
         }
     }
+    .await;
+    let unlocked = migrations::unlock(&client).await;
+    migrated?;
+    unlocked?;
     apply_role_passwords(&client, endpoint).await?;
     Database::connect(endpoint).await
 }
+
+/// Роли Zelk без схемы. Нужны до `pg_restore`: дамп назначает им владельцев и права,
+/// а роли в дамп одной базы не попадают.
+pub async fn ensure_roles(client: &impl GenericClient) -> Result<(), Error> {
+    client.batch_execute(include_str!("../sql/db/ensure_roles.sql")).await?;
+    Ok(())
+}
+
+/// Число проектов и версий одной строкой для `psql -Atc`: сверка базы до и после переноса.
+pub const PROJECT_COUNT_SQL: &str = include_str!("../sql/db/project_count.sql");
 
 /// Применяет недостающие встроенные миграции к уже развёрнутой базе. Возвращает применённые версии.
 pub async fn apply_migrations(config: &Config, admin: &AdminCredentials) -> Result<Vec<String>, Error> {
@@ -295,7 +363,12 @@ pub async fn apply_migrations(config: &Config, admin: &AdminCredentials) -> Resu
         ssl_root(endpoint),
     )
     .await?;
-    migrations::apply_embedded(&client).await
+    migrations::lock(&client).await?;
+    let applied = migrations::apply_embedded(&client).await;
+    let unlocked = migrations::unlock(&client).await;
+    let applied = applied?;
+    unlocked?;
+    Ok(applied)
 }
 
 pub async fn connect(

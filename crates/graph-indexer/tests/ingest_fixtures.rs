@@ -1,4 +1,4 @@
-//! Сквозная сборка фикстур в реальной БД (Docker из config.toml). Без БД тесты пропускаются с сообщением.
+//! Сквозная сборка фикстур на тестовой базе из `ZELK_TEST_ROOT`, см. `graph_db::test_root`.
 
 use graph_db::Database;
 use graph_indexer::pipeline::{self, IngestOptions, IngestReport, ProgressFn};
@@ -30,15 +30,11 @@ fn workspace_copy(name: &str) -> PathBuf {
     dir
 }
 
+/// Только на тестовой базе из `ZELK_TEST_ROOT`, см. `graph_db::test_root`.
 async fn connect() -> Option<Database> {
-    let (_, config) = graph_indexer::load_config().ok()?;
-    match graph_indexer::connect(&config).await {
-        Ok(db) => Some(db),
-        Err(e) => {
-            eprintln!("ПРОПУСК: БД недоступна ({e:#})");
-            None
-        }
-    }
+    let root = graph_db::test_root()?;
+    let config = graph_config::Config::load(root.join("config.toml")).expect("config.toml");
+    Some(graph_indexer::connect(&config).await.expect("тестовая база"))
 }
 
 async fn ingest(db: &Database, root: &Path) -> IngestReport {

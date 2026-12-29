@@ -129,17 +129,33 @@ pub async fn set_password(client: &impl GenericClient, login: &str, password_has
     Ok(())
 }
 
+/// Тот же отбор, что в `count_admins.sql`: убрать можно того, кто в счёт не входит.
+fn counts_as_admin(account: &Account) -> bool {
+    account.is_admin && account.is_active && account.has_password
+}
+
+/// Проверка числа администраторов и само изменение идут в одной транзакции под общей
+/// блокировкой: два встречных выключения не увидят оба «администраторов двое».
+async fn admins_locked(client: &mut tokio_postgres::Client) -> Result<tokio_postgres::Transaction<'_>, Error> {
+    let tx = client.transaction().await?;
+    tx.execute(include_str!("../sql/users/admins_lock.sql"), &[]).await?;
+    Ok(tx)
+}
+
 /// Первый администратор создаётся только пока в базе нет ни одного действующего.
 pub async fn create_first_admin(
-    client: &impl GenericClient,
+    client: &mut tokio_postgres::Client,
     login: &str,
     display_name: &str,
     password_hash: &str,
 ) -> Result<(), Error> {
-    if admin_count(client).await? > 0 {
+    let tx = admins_locked(client).await?;
+    if admin_count(&tx).await? > 0 {
         return Err(Error::Rejected("администратор уже создан".into()));
     }
-    create_user(client, login, display_name, password_hash, true).await
+    create_user(&tx, login, display_name, password_hash, true).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 pub async fn reset_admin_password(client: &impl GenericClient, login: &str, password_hash: &str) -> Result<(), Error> {
@@ -151,30 +167,34 @@ pub async fn reset_admin_password(client: &impl GenericClient, login: &str, pass
 }
 
 /// Выключение гасит сессии и токены. Последнего действующего администратора выключить нельзя.
-pub async fn set_active(client: &impl GenericClient, login: &str, active: bool) -> Result<(), Error> {
+pub async fn set_active(client: &mut tokio_postgres::Client, login: &str, active: bool) -> Result<(), Error> {
+    let tx = admins_locked(client).await?;
     if !active {
-        let account = by_login(client, login).await?.ok_or_else(|| Error::Rejected("пользователь не найден".into()))?;
-        if account.is_admin && admin_count(client).await? <= 1 {
+        let account = by_login(&tx, login).await?.ok_or_else(|| Error::Rejected("пользователь не найден".into()))?;
+        if counts_as_admin(&account) && admin_count(&tx).await? <= 1 {
             return Err(Error::Rejected("нельзя выключить последнего администратора".into()));
         }
     }
-    let n = client.execute(include_str!("../sql/users/set_active.sql"), &[&login, &active]).await?;
+    let n = tx.execute(include_str!("../sql/users/set_active.sql"), &[&login, &active]).await?;
     if n == 0 {
         return Err(Error::Rejected("пользователь не найден".into()));
     }
     if !active {
-        close_user(client, login).await?;
+        close_user(&tx, login).await?;
     }
+    tx.commit().await?;
     Ok(())
 }
 
-pub async fn delete_user(client: &impl GenericClient, login: &str) -> Result<(), Error> {
-    let account = by_login(client, login).await?.ok_or_else(|| Error::Rejected("пользователь не найден".into()))?;
-    if account.is_admin && admin_count(client).await? <= 1 {
+pub async fn delete_user(client: &mut tokio_postgres::Client, login: &str) -> Result<(), Error> {
+    let tx = admins_locked(client).await?;
+    let account = by_login(&tx, login).await?.ok_or_else(|| Error::Rejected("пользователь не найден".into()))?;
+    if counts_as_admin(&account) && admin_count(&tx).await? <= 1 {
         return Err(Error::Rejected("нельзя удалить последнего администратора".into()));
     }
-    close_user(client, login).await?;
-    client.execute(include_str!("../sql/users/delete_user.sql"), &[&login]).await?;
+    close_user(&tx, login).await?;
+    tx.execute(include_str!("../sql/users/delete_user.sql"), &[&login]).await?;
+    tx.commit().await?;
     Ok(())
 }
 

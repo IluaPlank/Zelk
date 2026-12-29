@@ -1,32 +1,17 @@
 //! Новый токен не отзывает уже выпущенные.
 
 use graph_config::Config;
-use graph_db::{admin_credentials, bootstrap, connect, project_root};
+use graph_db::{BASELINE_SQL, admin_credentials, bootstrap, connect, test_root};
 use mcp_server::issue_token;
 use uuid::Uuid;
 
+/// Только на тестовой базе из `ZELK_TEST_ROOT`, см. `graph_db::test_root`.
 #[tokio::test]
 async fn second_token_keeps_the_first() {
-    let root = match project_root() {
-        Ok(root) => root,
-        Err(_) => {
-            eprintln!("ПРОПУСК: нет config.toml рядом со schema.sql");
-            return;
-        }
-    };
+    let Some(root) = test_root() else { return };
     let config = Config::load(root.join("config.toml")).expect("config.toml");
-    let schema = std::fs::read_to_string(root.join("schema.sql")).expect("schema.sql");
-    let admin = match admin_credentials(&root) {
-        Ok(admin) => admin,
-        Err(_) => {
-            eprintln!("ПРОПУСК: нет POSTGRES_PASSWORD");
-            return;
-        }
-    };
-    if bootstrap(&config, &schema, &admin).await.is_err() {
-        eprintln!("ПРОПУСК: БД недоступна");
-        return;
-    }
+    let admin = admin_credentials(&root).expect("POSTGRES_PASSWORD тестовой базы");
+    bootstrap(&config, BASELINE_SQL, &admin).await.expect("тестовая база");
     let endpoint = config.database.active();
     let client = connect(&endpoint.host, endpoint.port, &endpoint.db_name, &admin.user, &admin.password)
         .await

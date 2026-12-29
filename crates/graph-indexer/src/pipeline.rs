@@ -126,6 +126,10 @@ pub struct IngestOptions {
     pub full_rebuild_threshold: Option<f64>,
     /// Каждая K-я запрошенная инкрементальная сборка выполняется полностью. `None` — 20, `Some(0)` выключает.
     pub shadow_full_every: Option<u32>,
+    /// `[incremental].trust_mtime`: файл с прежними mtime и размером не перечитывается.
+    pub trust_mtime: bool,
+    /// Ревизия, известная вызывающему (сборка GitLab из зеркала). `None` — спросить git в корне.
+    pub revision: Option<graph_db::ingest::RevisionRow>,
     /// Запуск SCIP-индексаторов. В тестах фикстур остаётся выключенным.
     pub scip: ScipOptions,
     /// Пустой флаг ничего не останавливает. Панель передаёт свой экземпляр.
@@ -160,6 +164,7 @@ impl IngestOptions {
             max_parallel_overlay_builds: Some(config.team.max_parallel_overlay_builds),
             full_rebuild_threshold: Some(config.incremental.full_rebuild_threshold),
             shadow_full_every: Some(config.incremental.shadow_full_every),
+            trust_mtime: config.incremental.trust_mtime,
             scip: ScipOptions {
                 enabled: true,
                 tools_dir: tool_manager::expand_tools_dir(&config.semantic.tools_dir),
@@ -284,7 +289,9 @@ pub async fn ensure_workspace(db_: &Database, root: &Path, display_name: Option<
 pub async fn ingest(db_: &Database, opts: &IngestOptions, progress: ProgressFn) -> Result<IngestReport> {
     let rules = register_catalogs(db_).await?;
     let ws = ensure_workspace(db_, &opts.root, opts.display_name.as_deref()).await?;
-    let lock_client = db_.writer().await?;
+    let mut lock_client = db_.writer().await?;
+    // Блокировки сеансовые: при раннем выходе или отмене соединение закрывается, а не уходит в пул с ними.
+    lock_client.taint();
     db::fail_stale_jobs(&**lock_client).await?;
     if !db::try_reserve_workspace(&**lock_client, ws.workspace_uid).await? {
         if let Some(other) = db::live_job(&**lock_client, ws.workspace_uid).await? {
@@ -366,11 +373,15 @@ pub async fn ingest(db_: &Database, opts: &IngestOptions, progress: ProgressFn) 
             report(&progress, "failed", 0, 0, message);
         }
     }
-    if let Some(slot) = build_slot {
-        db::release_build_slot(&**lock_client, overlay_slot, slot).await.ok();
+    let slot_released = match build_slot {
+        Some(slot) => db::release_build_slot(&**lock_client, overlay_slot, slot).await.is_ok(),
+        None => true,
+    };
+    let job_released = db::release_job_lock(&**lock_client, job).await.is_ok();
+    let reserve_released = db::release_workspace_reserve(&**lock_client, ws.workspace_uid).await.is_ok();
+    if slot_released && job_released && reserve_released {
+        lock_client.untaint();
     }
-    db::release_job_lock(&**lock_client, job).await.ok();
-    db::release_workspace_reserve(&**lock_client, ws.workspace_uid).await.ok();
     result
 }
 
@@ -480,7 +491,7 @@ async fn run(
     let ignore_fp = ignore_fingerprint(&root, &scan_opts.config_patterns);
     let scanned = {
         let root = root.clone();
-        tokio::task::spawn_blocking(move || scan::scan_from_directory(&root, &scan_opts)).await??
+        tokio::task::spawn_blocking(move || scan::scan(&root, &scan_opts)).await??
     };
     if scanned.files.is_empty() {
         return Err(anyhow!("после фильтрации в {} не осталось файлов для индексации", root.display()));
@@ -550,7 +561,7 @@ async fn run(
         let mut dirty = Vec::new();
         for (i, f) in scanned.files.iter().enumerate() {
             if let Some(prev) = base.files.get(&f.rel) {
-                if prev.mtime_ns == f.mtime_ns && prev.size == f.size as i64 {
+                if metadata_vouches(opts.trust_mtime, prev.mtime_ns, prev.size, f) {
                     slots[i] = Some(FileInfo {
                         hash: prev.hash.clone(),
                         line_count: prev.line_count,
@@ -630,7 +641,7 @@ async fn run(
     stamp(&mut tick, "hash", &mut timings);
 
     // ---- Ревизия, версия ----
-    let mut revision = revision::capture(&root);
+    let mut revision = opts.revision.clone().unwrap_or_else(|| revision::capture(&root));
     if revision.dirty_worktree {
         let mut listing: Vec<String> = files.iter().map(|f| format!("{}\0{}", f.rel, f.hash)).collect();
         listing.sort();
@@ -796,21 +807,22 @@ async fn run(
                 .into_par_iter()
                 .map(|(fi, key)| {
                     if stop.requested() {
-                        return (fi, key, ParseOutcome { status: ParseStatus::SyntaxError, error: Some("сборка остановлена".into()), artifact: None });
+                        return Ok((fi, key, ParseOutcome { status: ParseStatus::SyntaxError, error: Some("сборка остановлена".into()), artifact: None }));
                     }
                     let cu = &cus_ref[placed_ref[fi].cu.unwrap()];
-                    let outcome = match std::fs::read(&files_ref[fi].abs) {
+                    let outcome = match read_hashed(&files_ref[fi]) {
                         Ok(bytes) => adapters_ref[cu.adapter].parse_syntax(placed_ref[fi].class.format, &bytes),
-                        Err(e) => ParseOutcome { status: ParseStatus::SyntaxError, error: Some(e.to_string()), artifact: None },
+                        Err(Reread::Changed(error)) => return Err(anyhow!(error)),
+                        Err(Reread::Io(e)) => ParseOutcome { status: ParseStatus::SyntaxError, error: Some(e.to_string()), artifact: None },
                     };
                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if n % 200 == 0 || n == miss_total {
                         report(&progress, "parse", n, miss_total, i18n::t(lang, "indexer.parse-syntax"));
                     }
-                    (fi, key, outcome)
+                    Ok((fi, key, outcome))
                 })
-                .collect()
-        })
+                .collect::<Result<Vec<_>>>()
+        })?
     };
     let new_rows: Vec<db::NewArtifact> = tokio::task::block_in_place(|| {
         parsed
@@ -2091,7 +2103,11 @@ async fn repair_artifacts(
         if !placed[fi].class.parse {
             continue;
         }
-        let bytes = std::fs::read(&files[fi].abs).with_context(|| format!("чтение {}", files[fi].rel))?;
+        let bytes = match read_hashed(&files[fi]) {
+            Ok(bytes) => bytes,
+            Err(Reread::Changed(error)) => return Err(anyhow!(error)),
+            Err(Reread::Io(err)) => return Err(anyhow!("чтение {}: {err}", files[fi].rel)),
+        };
         let outcome = adapters[cus[ci].adapter].parse_syntax(placed[fi].class.format, &bytes);
         let manifest = adapters[cus[ci].adapter].manifest();
         rows.push(db::NewArtifact {
@@ -2261,11 +2277,11 @@ fn hash_files(list: Vec<scan::ScannedFile>, progress: &ProgressFn, stop: &StopFl
             }
             let head = &bytes[..bytes.len().min(8192)];
             let hash = sha256_hex(&bytes);
-            let binary = head.contains(&0);
+            let binary = looks_binary(head);
             remember_blob(&hash, &bytes, binary);
             Ok(FileInfo {
                 hash,
-                line_count: bytes.iter().filter(|b| **b == b'\n').count() as i32 + i32::from(!bytes.is_empty()),
+                line_count: if binary { 0 } else { extractors::tokens::line_count(&bytes) as i32 },
                 is_binary: binary,
                 rel: f.rel,
                 abs: f.abs,
@@ -2276,7 +2292,33 @@ fn hash_files(list: Vec<scan::ScannedFile>, progress: &ProgressFn, stop: &StopFl
         .collect()
 }
 
+/// Время изменения и размер не доказывают равенство содержимого: без явной настройки файл хешируется.
+fn metadata_vouches(trust_mtime: bool, prev_mtime_ns: i64, prev_size: i64, file: &scan::ScannedFile) -> bool {
+    trust_mtime && prev_mtime_ns == file.mtime_ns && prev_size == file.size as i64
+}
+
+enum Reread {
+    Io(std::io::Error),
+    Changed(String),
+}
+
+/// Байты для разбора — те же, что дали хеш версии. Артефакт хранится по этому хешу, и разбор
+/// изменившегося между чтениями файла лёг бы в кэш под чужим ключом.
+fn read_hashed(file: &FileInfo) -> std::result::Result<Vec<u8>, Reread> {
+    let bytes = std::fs::read(&file.abs).map_err(Reread::Io)?;
+    if sha256_hex(&bytes) != file.hash {
+        return Err(Reread::Changed(format!("файл {} изменился во время сборки, запустите её заново", file.rel)));
+    }
+    Ok(bytes)
+}
+
 /// Копия текста по хешу рядом с программой. Старые сборки её не писали, поэтому для них сравнить код нельзя.
+/// Нулевой байт в начале — двоичный файл. Исключение — UTF-16 LE с BOM: в нём нули на месте
+/// старших байтов латиницы, а `decode_source` читает его как текст.
+fn looks_binary(head: &[u8]) -> bool {
+    head.contains(&0) && !head.starts_with(&[0xFF, 0xFE])
+}
+
 fn remember_blob(hash: &str, bytes: &[u8], binary: bool) {
     if binary || bytes.len() > 5_000_000 {
         return;
@@ -2361,6 +2403,49 @@ fn occurrence_key(
         occurrence.raw.clone(),
         occurrence.expected_edge_kind.clone(),
     )
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{FileInfo, Reread, metadata_vouches, read_hashed, sha256_hex};
+
+    #[test]
+    fn same_mtime_and_size_is_rehashed_unless_the_setting_allows_it() {
+        let file = crate::scan::ScannedFile { rel: "a.py".into(), abs: "a.py".into(), size: 6, mtime_ns: 42 };
+        assert!(!metadata_vouches(false, 42, 6, &file));
+        assert!(metadata_vouches(true, 42, 6, &file));
+        assert!(!metadata_vouches(true, 41, 6, &file));
+    }
+
+    #[test]
+    fn file_changed_after_hashing_is_not_parsed() {
+        let dir = std::env::temp_dir().join(format!("zelk-snapshot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let abs = dir.join("a.py");
+        std::fs::write(&abs, "x = 1\n").unwrap();
+        let file = FileInfo {
+            rel: "a.py".into(),
+            abs: abs.clone(),
+            size: 6,
+            mtime_ns: 0,
+            hash: sha256_hex(b"x = 1\n"),
+            line_count: 1,
+            is_binary: false,
+        };
+        assert_eq!(read_hashed(&file).ok().as_deref(), Some(&b"x = 1\n"[..]));
+        std::fs::write(&abs, "x = 2\n").unwrap();
+        assert!(matches!(read_hashed(&file), Err(Reread::Changed(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn utf16_text_is_text_with_the_same_line_count() {
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend("Процедура А()\r\nКонецПроцедуры\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        assert!(!super::looks_binary(&utf16));
+        assert!(super::looks_binary(b"PK\x03\x04\x00\x00"));
+        assert_eq!(extractors::tokens::line_count(&utf16), extractors::tokens::line_count("Процедура А()\nКонецПроцедуры\n".as_bytes()));
+    }
 }
 
 #[cfg(test)]

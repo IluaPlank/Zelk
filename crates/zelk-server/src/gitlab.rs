@@ -218,6 +218,24 @@ impl Mirror {
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 
+    /// Родители и дерево коммита. Рабочий каталог зеркала не репозиторий, поэтому ревизию сборки
+    /// берут отсюда, а не из `git -C tree`.
+    pub fn commit_meta(&self, commit: &str) -> Result<(Vec<String>, String), String> {
+        if !valid_commit(commit) {
+            return Err("недопустимый коммит".into());
+        }
+        let mut cmd = self.in_repo();
+        cmd.args(["log", "-1", "--format=%P%n%T", "--end-of-options", commit]);
+        let out = String::from_utf8_lossy(&self.run(cmd)?).to_string();
+        let mut lines = out.lines();
+        let parents = lines.next().unwrap_or("").split_whitespace().map(str::to_string).collect();
+        let tree = lines.next().unwrap_or("").trim().to_string();
+        if tree.is_empty() {
+            return Err("дерево коммита не определено".into());
+        }
+        Ok((parents, tree))
+    }
+
     /// Файл на коммите: `git cat-file blob <коммит>:<путь>`. Рабочая копия не нужна.
     pub fn read_at(&self, commit: &str, path: &str) -> Result<Vec<u8>, String> {
         if !valid_commit(commit) {

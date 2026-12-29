@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 extractors = { path = "../extractors" }
+local-search = { path = "../local-search" }
 graph-config = { path = "../graph-config" }
 graph-db = { path = "../graph-db" }
 semantic-scip = { path = "../semantic-scip" }

@@ -82,7 +82,7 @@ pub fn truncate_chars(text: &str, max: usize) -> String {
 }
 
 /// UTF-8, BOM, UTF-16 LE, иначе Windows-1251. Реализация общая с локальным поиском.
-pub use local_search::decode_source;
+pub use local_search::{decode_source, line_count};
 
 #[cfg(test)]
 mod tests {

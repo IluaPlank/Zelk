@@ -13,7 +13,7 @@ use crate::*;
 use serde_json::json;
 
 pub const ADAPTER_NAME: &str = "onec";
-pub const ADAPTER_VERSION: &str = "0.4.0";
+pub const ADAPTER_VERSION: &str = "0.4.1";
 pub const HASH_SCHEME_BSL: &str = "bsl-n1n2-v1";
 pub const HASH_SCHEME_XML: &str = "onec-xml-n1-v1";
 

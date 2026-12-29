@@ -96,6 +96,9 @@ pub struct DbEndpoint {
     /// Тег образа контейнера, например `18.6-alpine`. Для установленного PostgreSQL не используется.
     #[serde(default = "default_image_tag")]
     pub image_tag: String,
+    /// Том Docker с данными. Пусто — том первой установки; после смены основной версии здесь новое имя.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub volume: String,
 }
 
 fn default_image_tag() -> String {
@@ -151,6 +154,10 @@ pub struct ServerSection {
     /// Пустая строка — приём webhook выключен.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub gitlab_webhook_secret_hash: String,
+    /// Адрес MCP, который видят клиенты на других машинах: `https://zelk.example:8766/mcp`.
+    /// Нужен за NAT и обратным прокси. Пусто — адрес строит клиент из адреса сервера.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub public_mcp_url: String,
     /// `ru` или `en`. Пустое поле и отсутствие ключа — язык интерфейса системы.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
@@ -279,6 +286,10 @@ pub struct McpSection {
 pub struct IncrementalSection {
     pub full_rebuild_threshold: f64,
     pub shadow_full_every: u32,
+    /// Не перечитывать файл с прежними временем изменения и размером. Быстрее, но правка,
+    /// сохранившая оба признака, останется незамеченной. По умолчанию хешируется каждый файл.
+    #[serde(default)]
+    pub trust_mtime: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -403,6 +414,33 @@ pub fn service_url(bind: &str, port: u16, path: &str) -> String {
     format!("{scheme}://{host}:{port}{path}")
 }
 
+/// Адрес MCP для клиентов на других машинах. `None` — сервер своего внешнего имени не знает
+/// (слушает все адреса, `public_mcp_url` не задан), и адрес строит клиент из адреса сервера.
+pub fn advertised_mcp_url(public_url: &str, bind: &str, port: u16) -> Option<String> {
+    let public_url = public_url.trim();
+    if !public_url.is_empty() {
+        return Some(public_url.to_string());
+    }
+    match bind.trim() {
+        "0.0.0.0" | "::" | "[::]" => None,
+        _ => Some(service_url(bind, port, "/mcp")),
+    }
+}
+
+/// `public_mcp_url`: пусто или `http(s)://хост[:порт]/путь` без учётных данных и пробелов.
+pub fn validate_public_url(text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    let rest = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://")).ok_or("адрес MCP: http:// или https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || text.chars().any(char::is_whitespace) {
+        return Err("адрес MCP: имя хоста без учётных данных и пробелов".into());
+    }
+    Ok(text.to_string())
+}
+
 pub fn hash_secret(password: &str) -> Result<String, String> {
     if password.chars().count() < 8 {
         return Err("пароль короче 8 символов".into());
@@ -441,6 +479,19 @@ mod tests {
         assert_eq!(service_url("127.0.0.1", 9020, "/mcp"), "http://127.0.0.1:9020/mcp");
         assert_eq!(service_url("0.0.0.0", 9020, "/mcp"), "https://127.0.0.1:9020/mcp");
         assert_eq!(service_url("10.0.0.8", 8765, ""), "https://10.0.0.8:8765");
+    }
+
+    #[test]
+    fn remote_clients_never_get_a_made_up_loopback_mcp_url() {
+        assert_eq!(advertised_mcp_url("", "0.0.0.0", 9020), None);
+        assert_eq!(advertised_mcp_url("", "::", 9020), None);
+        assert_eq!(advertised_mcp_url("", "10.0.0.8", 9020).as_deref(), Some("https://10.0.0.8:9020/mcp"));
+        assert_eq!(advertised_mcp_url(" https://zelk.example/mcp ", "0.0.0.0", 9020).as_deref(), Some("https://zelk.example/mcp"));
+        assert_eq!(validate_public_url("").unwrap(), "");
+        assert!(validate_public_url("https://zelk.example:8766/mcp").is_ok());
+        assert!(validate_public_url("ftp://zelk.example").is_err());
+        assert!(validate_public_url("https://user@zelk.example").is_err());
+        assert!(validate_public_url("https:///mcp").is_err());
     }
 
     #[test]

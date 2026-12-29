@@ -1,27 +1,17 @@
 //! Интерфейс PostgreSQL: типизированные операции, подтверждение, журнал и скрытые колонки.
-//! Без config.toml, пароля администратора и базы тест пропускается.
+//! Только на тестовой базе из `ZELK_TEST_ROOT`, см. `graph_db::test_root`.
 
 use graph_config::Config;
 use graph_db::admin::{self, GrantRole, Operation};
-use graph_db::{admin_credentials, bootstrap, project_root};
+use graph_db::{BASELINE_SQL, admin_credentials, bootstrap, test_root};
 use uuid::Uuid;
 
 #[tokio::test]
 async fn admin_operations_are_typed_confirmed_and_audited() {
-    let Ok(root) = project_root() else {
-        eprintln!("ПРОПУСК: нет config.toml");
-        return;
-    };
+    let Some(root) = test_root() else { return };
     let config = Config::load(root.join("config.toml")).expect("config.toml");
-    let schema = std::fs::read_to_string(root.join("schema.sql")).expect("schema.sql");
-    let Ok(credentials) = admin_credentials(&root) else {
-        eprintln!("ПРОПУСК: нет POSTGRES_PASSWORD");
-        return;
-    };
-    let Ok(db) = bootstrap(&config, &schema, &credentials).await else {
-        eprintln!("ПРОПУСК: БД недоступна");
-        return;
-    };
+    let credentials = admin_credentials(&root).expect("POSTGRES_PASSWORD тестовой базы");
+    let db = bootstrap(&config, BASELINE_SQL, &credentials).await.expect("тестовая база");
     let mut client = db.writer().await.expect("writer");
 
     let slug = format!("adm-{}", Uuid::new_v4().simple());

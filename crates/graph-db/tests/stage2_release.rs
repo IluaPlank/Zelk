@@ -1,35 +1,19 @@
 //! Проверки релиза к PostgreSQL: доступ, webhook, слой, журнал, хранение, окно базы.
-//! Без config.toml и базы тест пропускается.
+//! Только на тестовой базе из `ZELK_TEST_ROOT`, см. `graph_db::test_root`.
 
 use graph_config::Config;
 use graph_db::ingest::{apply_retention, release_workspace_reserve, try_reserve_workspace};
 use graph_db::release;
-use graph_db::{admin_credentials, bootstrap, connect, project_root, rollback_to_version};
+use graph_db::{BASELINE_SQL, admin_credentials, bootstrap, connect, rollback_to_version, test_root};
 use std::time::Instant;
 use uuid::Uuid;
 
 #[tokio::test]
 async fn release_checks_hit_postgres() {
-    let root = match project_root() {
-        Ok(root) => root,
-        Err(_) => {
-            eprintln!("ПРОПУСК: нет config.toml");
-            return;
-        }
-    };
+    let Some(root) = test_root() else { return };
     let config = Config::load(root.join("config.toml")).expect("config.toml");
-    let schema = std::fs::read_to_string(root.join("schema.sql")).expect("schema.sql");
-    let admin = match admin_credentials(&root) {
-        Ok(admin) => admin,
-        Err(_) => {
-            eprintln!("ПРОПУСК: нет POSTGRES_PASSWORD");
-            return;
-        }
-    };
-    if bootstrap(&config, &schema, &admin).await.is_err() {
-        eprintln!("ПРОПУСК: БД недоступна");
-        return;
-    }
+    let admin = admin_credentials(&root).expect("POSTGRES_PASSWORD тестовой базы");
+    bootstrap(&config, BASELINE_SQL, &admin).await.expect("тестовая база");
     let endpoint = config.database.active();
     let client = connect(
         &endpoint.host,
@@ -160,18 +144,34 @@ async fn release_checks_hit_postgres() {
     let again = release::accept_webhook(&client, ws, "d1", "main", "aaa", "2026-01-01T00:00:00Z")
         .await
         .unwrap();
-    let stale = release::accept_webhook(&client, ws, "d0", "main", "old", "2025-01-01T00:00:00Z")
+    let reset = release::accept_webhook(&client, ws, "d0", "main", "old", "2025-01-01T00:00:00Z")
         .await
         .unwrap();
     assert_eq!(first, "accepted");
     assert_eq!(again, "duplicate");
-    assert_eq!(stale, "stale");
+    assert_eq!(reset, "accepted", "force-push на старый коммит — законная вершина");
     let tip: String = client
         .query_one("SELECT commit_sha FROM gitlab_branch_tips WHERE workspace_uid = $1 AND branch = 'main'", &[&ws])
         .await
         .unwrap()
         .get(0);
-    assert_eq!(tip, "aaa", "устаревший webhook не откатывает коммит");
+    assert_eq!(tip, "old");
+
+    release::gitlab_build_wanted(&client, ws, "main").await.unwrap();
+    assert!(release::gitlab_due_builds(&client).await.unwrap().contains(&ws));
+    release::gitlab_build_failed(&client, ws, "main", "сеть").await.unwrap();
+    assert!(!release::gitlab_due_builds(&client).await.unwrap().contains(&ws), "повтор отложен");
+    release::gitlab_build_wanted(&client, ws, "main").await.unwrap();
+    assert!(release::gitlab_due_builds(&client).await.unwrap().contains(&ws), "повторная доставка снова запрашивает сборку");
+    release::gitlab_build_done(&client, ws, "main", "bbb").await.unwrap();
+    assert_eq!(release::gitlab_built_sha(&client, ws, "main").await.unwrap().as_deref(), Some("bbb"));
+    assert!(!release::gitlab_due_builds(&client).await.unwrap().contains(&ws));
+    let tip: String = client
+        .query_one("SELECT commit_sha FROM gitlab_branch_tips WHERE workspace_uid = $1 AND branch = 'main'", &[&ws])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(tip, "bbb", "собранная вершина — фактическая");
 
     let secret = "glpat-read-only";
     let secret_id = format!("sec-{slug}");

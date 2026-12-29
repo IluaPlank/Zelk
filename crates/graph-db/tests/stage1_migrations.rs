@@ -2,34 +2,16 @@
 
 use graph_config::Config;
 use graph_db::migrations::{self, BASELINE};
-use graph_db::{admin_credentials, bootstrap, connect, project_root};
+use graph_db::{BASELINE_SQL, admin_credentials, bootstrap, connect, test_root};
 use std::time::Instant;
 
 #[tokio::test]
 async fn migration_applies_once_and_name_lookup_uses_the_index() {
-    let root = match project_root() {
-        Ok(root) => root,
-        Err(_) => {
-            eprintln!("ПРОПУСК: нет config.toml");
-            return;
-        }
-    };
+    let Some(root) = test_root() else { return };
     let config = Config::load(root.join("config.toml")).expect("config");
-    let schema = std::fs::read_to_string(root.join("schema.sql")).expect("schema");
-    let admin = match admin_credentials(&root) {
-        Ok(admin) => admin,
-        Err(_) => {
-            eprintln!("ПРОПУСК: нет пароля");
-            return;
-        }
-    };
-    let _db = match bootstrap(&config, &schema, &admin).await {
-        Ok(db) => db,
-        Err(err) => {
-            eprintln!("ПРОПУСК: {err}");
-            return;
-        }
-    };
+    let schema = BASELINE_SQL;
+    let admin = admin_credentials(&root).expect("POSTGRES_PASSWORD тестовой базы");
+    let _db = bootstrap(&config, schema, &admin).await.expect("тестовая база");
     let endpoint = config.database.active();
     let client = connect(
         &endpoint.host,
@@ -57,6 +39,18 @@ async fn migration_applies_once_and_name_lookup_uses_the_index() {
         again.is_empty(),
         "повторный старт не применяет миграции: {again:?}"
     );
+    bootstrap(&config, schema, &admin).await.expect("повторный старт");
+    for (function, newer) in [
+        ("mcp_resolve_token(text)", "zelk_grant_allows"),
+        ("mcp_symbol_descendants(bigint[])", "mcp_visible_versions"),
+    ] {
+        let body: String = client
+            .query_one("SELECT pg_get_functiondef($1::regprocedure)", &[&function])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(body.contains(newer), "после повторного старта {function} вернулась к телу из schema.sql");
+    }
 
     let explain = client
         .query(

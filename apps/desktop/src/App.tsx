@@ -36,11 +36,23 @@ const CHANGE = {
 function loadSettings() {
   const saved = JSON.parse(localStorage.getItem("zelk-settings") || "{}");
   return {
-    server: saved.server || "http://127.0.0.1:8765",
+    server: serverOrigin(saved.server || "") || "http://127.0.0.1:8765",
     token: "",
     showFixtures: saved.showFixtures === true,
     theme: saved.theme === "light" || saved.theme === "dark" ? saved.theme : "auto",
   };
+}
+
+// Адрес сервера как источник `схема://хост:порт`. Сессия хранится и отправляется только ему.
+function serverOrigin(text: string): string | null {
+  try {
+    const url = new URL(text.trim());
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    if (url.username || url.password || !url.hostname) return null;
+    return url.origin;
+  } catch {
+    return null;
+  }
 }
 
 function resolveTheme(choice, date = new Date()) {
@@ -122,7 +134,7 @@ export default function App() {
   const [online, setOnline] = useState(false);
   const ask = useAsk();
   const readyFor = useRef("");
-  const tokenLoaded = useRef(false);
+  const [serverDraft, setServerDraft] = useState(settings.server);
   const deletingLock = useRef(false);
   const deletingProjectLock = useRef(false);
   // Открытый сейчас проект: долгие запросы сверяются с ним, когда приходит ответ.
@@ -138,6 +150,9 @@ export default function App() {
   const [isAdmin, setIsAdmin] = useState(false);
   const [needsAdmin, setNeedsAdmin] = useState(false);
   const [signedIn, setSignedIn] = useState(false);
+  const authGeneration = useRef(0);
+  // Последний запрос каждого вида: ответ более раннего, пришедший позже, не показывается.
+  const latest = useRef({ search: 0, symbol: 0, diff: 0, quality: 0 });
   const [loginError, setLoginError] = useState("");
 
   useEffect(() => {
@@ -147,17 +162,9 @@ export default function App() {
       if (legacyToken) setSettings((current) => ({ ...current, token: legacyToken }));
       return;
     }
-    window.__TAURI_INTERNALS__.invoke("panel_token_get").then(async (stored) => {
-      const token = stored || "";
-      tokenLoaded.current = true;
-      if (token) setSettings((current) => ({ ...current, token }));
-    }).catch((error) => {
-      tokenLoaded.current = true;
-      showToast(`Сессия не прочитана: ${String(error && error.message || error)}`, false);
-    });
     if (!saved.server) {
       window.__TAURI_INTERNALS__.invoke("installed_server").then((server) => {
-        if (server) setSettings((current) => ({ ...current, server }));
+        if (server) switchServer(server);
       }).catch((error) => {
         showToast(`Адрес установленного сервера не прочитан: ${String(error && error.message || error)}`, false);
       });
@@ -189,8 +196,16 @@ export default function App() {
       showToast("Токен записывается в окне Zelk.", false);
       return;
     }
-    if (!project || !project.root) {
-      showToast("Сначала выберите проект. Без папки токен записать некуда.", false);
+    if (!project) {
+      showToast("Сначала выберите проект.", false);
+      return;
+    }
+    const server = settings.server;
+    try {
+      const known = await window.__TAURI_INTERNALS__.invoke("local_root_get", { server, projectId: project.id });
+      if (!known && !(await chooseLocalRoot())) return;
+    } catch (error) {
+      showToast(String(error && error.message || error), false);
       return;
     }
     const body: ProjectToken | { error: string } = await api(`/api/projects/${project.id}/token`, { method: "POST" });
@@ -199,16 +214,34 @@ export default function App() {
       return;
     }
     try {
-      await window.__TAURI_INTERNALS__.invoke("write_project_token", {
-        root: project.root,
+      const root: string = await window.__TAURI_INTERNALS__.invoke("write_project_token", {
+        server,
         token: body.token,
         projectId: body.project_id,
         mcpUrl: body.mcp_url,
+        mcpPort: body.mcp_port,
+        mcpScheme: body.mcp_scheme,
         stacks: Array.isArray(body.stacks) ? body.stacks : [],
       });
-      showToast("Токен записан в .mcpgraph и в .cursor/mcp.json. Обновите MCP в Cursor, и агент увидит инструменты.");
+      showToast(`Токен записан в ${root}: .mcpgraph и .cursor/mcp.json. Обновите MCP в Cursor, и агент увидит инструменты.`);
     } catch (error) {
       showToast(String(error && error.message || error), false);
+    }
+  }
+
+  /** Папка рабочей копии выбранного проекта на этой машине: путь на сервере здесь не годится. */
+  async function chooseLocalRoot(): Promise<boolean> {
+    if (!inDesktop() || !project) return false;
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({ directory: true, multiple: false, title: `Рабочая копия «${project.name}» на этом компьютере` });
+    if (typeof picked !== "string" || !picked) return false;
+    try {
+      const saved: string = await window.__TAURI_INTERNALS__.invoke("local_root_set", { server: settings.server, projectId: project.id, root: picked });
+      showToast(`Папка проекта на этом компьютере: ${saved}`);
+      return true;
+    } catch (error) {
+      showToast(String(error && error.message || error), false);
+      return false;
     }
   }
 
@@ -237,6 +270,7 @@ export default function App() {
         if (body && body.status === 401) {
           setSignedIn(false);
           setSettings((current) => ({ ...current, token: "" }));
+          saveToken(settings.server, "");
         }
         return;
       }
@@ -256,15 +290,50 @@ export default function App() {
     localStorage.setItem("zelk-settings", JSON.stringify(rest));
   }, [settings]);
 
+  // Сессия читается из хранилища для того сервера, который сейчас выбран, и только ему отправляется.
   useEffect(() => {
-    if (!inDesktop() || !tokenLoaded.current) return;
-    const timer = setTimeout(() => {
-      window.__TAURI_INTERNALS__.invoke("panel_token_set", { token: settings.token }).catch((error) => {
-        showToast(`Сессия не сохранена: ${String(error && error.message || error)}`, false);
-      });
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [settings.token]);
+    setServerDraft(settings.server);
+    if (!inDesktop()) return;
+    const server = settings.server;
+    let live = true;
+    window.__TAURI_INTERNALS__.invoke("panel_token_get", { server }).then((stored) => {
+      if (live && stored) setSettings((current) => (current.server === server && !current.token ? { ...current, token: stored } : current));
+    }).catch((error) => {
+      if (live) showToast(`Сессия не прочитана: ${String(error && error.message || error)}`, false);
+    });
+    return () => {
+      live = false;
+    };
+  }, [settings.server]);
+
+  function saveToken(server: string, token: string) {
+    if (!inDesktop()) return;
+    window.__TAURI_INTERNALS__.invoke("panel_token_set", { server, token }).catch((error) => {
+      showToast(`Сессия не сохранена: ${String(error && error.message || error)}`, false);
+    });
+  }
+
+  // Смена адреса сбрасывает сессию до первого запроса к новому серверу.
+  function switchServer(text: string): string | null {
+    const server = serverOrigin(text);
+    if (!server) return null;
+    setSettings((current) => (current.server === server ? current : { ...current, server, token: "" }));
+    return server;
+  }
+
+  function applyServer() {
+    const server = switchServer(serverDraft);
+    if (!server) {
+      showToast("Адрес сервера: http:// или https:// и имя хоста.", false);
+      return;
+    }
+    if (server !== settings.server) {
+      setSignedIn(false);
+      setIsAdmin(false);
+      setWho("");
+      setProjects([]);
+    }
+  }
 
   useEffect(() => {
     const apply = () => {
@@ -295,10 +364,15 @@ export default function App() {
     if (projectId) localStorage.setItem("zelk-project", projectId);
   }, [projectId]);
 
+  // Каждый вход, выход и смена сервера или сессии начинают новое поколение: ответ о состоянии
+  // входа, запрошенный в прежнем поколении, отбрасывается.
   useEffect(() => {
-    fetch(`${settings.server}/api/auth/status`, { headers: settings.token ? { Authorization: `Bearer ${settings.token}` } : {} })
+    const generation = ++authGeneration.current;
+    const abort = new AbortController();
+    fetch(`${settings.server}/api/auth/status`, { headers: settings.token ? { Authorization: `Bearer ${settings.token}` } : {}, signal: abort.signal })
       .then((response) => response.json())
       .then((body) => {
+        if (generation !== authGeneration.current) return;
         setNeedsAdmin(Boolean(body && body.needs_admin));
         if (body && body.login) {
           setSignedIn(true);
@@ -310,8 +384,9 @@ export default function App() {
         }
       })
       .catch(() => {
-        setSignedIn(false);
+        if (generation === authGeneration.current) setSignedIn(false);
       });
+    return () => abort.abort();
   }, [settings.server, settings.token]);
 
   useEffect(() => {
@@ -363,11 +438,14 @@ export default function App() {
 
   async function reloadQuality() {
     if (!projectId) return;
+    const ticket = ++latest.current.quality;
+    let body;
     try {
-      setQuality(await api(`/api/projects/${projectId}/quality`));
+      body = await api(`/api/projects/${projectId}/quality`);
     } catch (err) {
-      setQuality({ error: String(err) });
+      body = { error: String(err) };
     }
+    if (ticket === latest.current.quality && openProjectId.current === projectId) setQuality(body);
   }
 
   useEffect(() => {
@@ -441,24 +519,29 @@ export default function App() {
       return;
     }
     setSearching(true);
+    const ticket = ++latest.current.search;
+    let body;
     try {
-      const body = await api(`/api/projects/${projectId}/symbols?q=${encodeURIComponent(query.trim())}`);
-      setHits(body);
+      body = await api(`/api/projects/${projectId}/symbols?q=${encodeURIComponent(query.trim())}`);
     } catch (err) {
-      setHits({ error: String(err) });
-    } finally {
-      setSearching(false);
+      body = { error: String(err) };
     }
+    if (ticket !== latest.current.search) return;
+    setSearching(false);
+    if (openProjectId.current === projectId) setHits(body);
   }
 
   async function openSymbol(item) {
     setDetailId(item.id);
     setDetail({ loading: true });
+    const ticket = ++latest.current.symbol;
+    let body;
     try {
-      setDetail(await api(`/api/projects/${projectId}/symbols/${item.id}`));
+      body = await api(`/api/projects/${projectId}/symbols/${item.id}`);
     } catch (err) {
-      setDetail({ error: String(err) });
+      body = { error: String(err) };
     }
+    if (ticket === latest.current.symbol && openProjectId.current === projectId) setDetail(body);
   }
 
   async function reloadVersions() {
@@ -549,6 +632,7 @@ export default function App() {
   }
 
   function togglePick(id) {
+    latest.current.diff++;
     setPicked((current) => {
       if (current.includes(id)) return current.filter((item) => item !== id);
       return [...current, id].slice(-2);
@@ -558,7 +642,9 @@ export default function App() {
 
   async function compare() {
     if (picked.length < 2) return;
+    const ticket = ++latest.current.diff;
     const body = await api(`/api/projects/${projectId}/diff?base=${picked[0]}&head=${picked[1]}`);
+    if (ticket !== latest.current.diff || openProjectId.current !== projectId) return;
     setDiff(body.error ? { error: body.error } : body);
   }
 
@@ -649,18 +735,26 @@ export default function App() {
   async function enter(event) {
     event.preventDefault();
     setLoginError("");
+    const server = switchServer(serverDraft);
+    if (!server) {
+      setLoginError("Адрес сервера: http:// или https:// и имя хоста.");
+      return;
+    }
+    const generation = ++authGeneration.current;
     try {
-      const response = await fetch(`${settings.server}/api/auth/login`, {
+      const response = await fetch(`${server}/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ login: loginName.trim(), password: loginPassword }),
       });
       const body = await readJson(response);
+      if (generation !== authGeneration.current) return;
       if (!response.ok || !body.token) {
         setLoginError(body.error || "Неверный логин или пароль.");
         return;
       }
-      setSettings((current) => ({ ...current, token: body.token }));
+      setSettings((current) => ({ ...current, server, token: body.token }));
+      saveToken(server, body.token);
       setWho(body.display_name || body.login);
       setIsAdmin(Boolean(body.is_admin));
       setSignedIn(true);
@@ -671,12 +765,14 @@ export default function App() {
   }
 
   async function leave() {
+    ++authGeneration.current;
     try {
       await api("/api/auth/logout", { method: "POST" });
     } catch {
       /* выход всё равно очищает сессию окна */
     }
     setSettings((current) => ({ ...current, token: "" }));
+    saveToken(settings.server, "");
     setSignedIn(false);
     setIsAdmin(false);
     setWho("");
@@ -691,7 +787,7 @@ export default function App() {
             <h1>Вход в Zelk</h1>
             {needsAdmin ? <p className="lead">Администратор ещё не создан. На машине сервера выполните Zelk-service create-admin.</p> : <p className="lead">Введите логин и пароль.</p>}
             <form onSubmit={enter} className="open">
-              <label>Адрес сервера<input value={settings.server} onChange={(event) => setSettings({ ...settings, server: event.target.value })} /></label>
+              <label>Адрес сервера<input value={serverDraft} onChange={(event) => setServerDraft(event.target.value)} /></label>
               <label>Логин<input value={loginName} onChange={(event) => setLoginName(event.target.value)} autoComplete="username" /></label>
               <label>Пароль<input type="password" value={loginPassword} onChange={(event) => setLoginPassword(event.target.value)} autoComplete="current-password" /></label>
               {loginError ? <p className="field-error">{loginError}</p> : null}
@@ -925,6 +1021,7 @@ export default function App() {
               ))}
               {inDesktop() ? null : <p className="lead">Галки работают в окне Zelk.</p>}
               <button type="button" className="quiet" onClick={writeToken}>Записать токен в выбранный проект</button>
+              {inDesktop() ? <button type="button" className="quiet" onClick={() => void chooseLocalRoot()}>Папка проекта на этом компьютере…</button> : null}
             </div>
             {isAdmin ? (
               <details className="extra">
@@ -939,7 +1036,8 @@ export default function App() {
             </div>
             <details className="extra">
               <summary>Для отладки</summary>
-              <label>Адрес сервера<input value={settings.server} onChange={(event) => setSettings({ ...settings, server: event.target.value })} /></label>
+              <label>Адрес сервера<input value={serverDraft} onChange={(event) => setServerDraft(event.target.value)} /></label>
+              <button type="button" className="quiet" disabled={serverOrigin(serverDraft) === settings.server} onClick={applyServer}>Сменить сервер</button>
               <label className="check"><input type="checkbox" checked={showFixtures} onChange={(event) => setSettings({ ...settings, showFixtures: event.target.checked })} /> Показывать служебные проекты</label>
               <button type="button" className="quiet" onClick={() => { refreshProjects(); api("/api/status").then(setStatus); }}>Проверить связь</button>
             </details>

@@ -614,7 +614,7 @@ struct ListedPython {
 }
 
 fn discover_python_paths() -> Vec<ListedPython> {
-    let mut listed = Vec::new();
+    let mut listed: Vec<ListedPython> = Vec::new();
     #[cfg(windows)]
     {
         let text = spawn_text(Path::new("py"), &["-0p"], Duration::from_secs(8));
@@ -663,16 +663,24 @@ fn parse_py_list(text: &str) -> Vec<ListedPython> {
     out
 }
 
+/// Только интерпретатор из найденных на сервере: путь, присланный разработчиком проекта, сервер не запускает.
+pub fn listed_python(choice: &str) -> Result<PathBuf, String> {
+    let choice = Path::new(choice.trim());
+    python_interpreters()
+        .into_iter()
+        .find(|item| paths_eq(&item.path, choice))
+        .map(|item| item.path)
+        .ok_or_else(|| "Можно выбрать только Python, найденный на сервере. Другой путь задаёт администратор.".into())
+}
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 fn probe_python(path: &Path) -> Option<String> {
-    let mut cmd = Command::new(path);
-    cmd.arg("--version");
-    hide_window(&mut cmd);
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    probe_python_within(path, PROBE_TIMEOUT)
+}
+
+fn probe_python_within(path: &Path, timeout: Duration) -> Option<String> {
+    let text = spawn_text(path, &["--version"], timeout);
     text.lines().map(str::trim).find(|line| line.starts_with("Python ")).map(str::to_string)
 }
 
@@ -704,7 +712,7 @@ fn prepend_path(dir: &Path) -> String {
 
 fn spawn_text(exe: &Path, args: &[&str], timeout: Duration) -> String {
     let mut cmd = Command::new(exe);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -849,6 +857,36 @@ pub fn tools() -> &'static [Tool] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hanging_interpreter_probe_gives_up_on_time() {
+        let dir = std::env::temp_dir().join(format!("zelk-hang-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(windows)]
+        let stub = {
+            let path = dir.join("python.cmd");
+            fs::write(&path, "@ping -n 30 127.0.0.1 >nul\r\n@echo Python 3.12.0\r\n").unwrap();
+            path
+        };
+        #[cfg(not(windows))]
+        let stub = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("python");
+            fs::write(&path, "#!/bin/sh\nsleep 30\necho Python 3.12.0\n").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let started = Instant::now();
+        assert_eq!(probe_python_within(&stub, Duration::from_millis(500)), None);
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlisted_interpreter_path_is_refused() {
+        let missing = std::env::temp_dir().join("zelk-no-such-dir").join("python.exe");
+        assert!(listed_python(&missing.display().to_string()).is_err());
+    }
 
     fn env(trust: bool, download: bool) -> Env {
         Env { tools_dir: PathBuf::from("tools"), allow_download: download, trust_build: trust }

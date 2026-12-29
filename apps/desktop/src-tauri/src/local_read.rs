@@ -43,42 +43,23 @@ pub fn complete_source(root: &Path, reply: &mut Value) -> bool {
     let Ok(bytes) = std::fs::read(full) else { return false };
     let disk_hash = sha256_hex(&bytes);
     let fresh = index_hash.as_deref() == Some(disk_hash.as_str());
-    let source = String::from_utf8_lossy(&bytes);
+    let source = local_search::decode_source(&bytes);
     let from = start + offset;
-    let mut stop = end;
-    let mut cut = false;
     if from > end {
         return false;
     }
-    if stop - from + 1 > LINE_CAP {
-        stop = from + LINE_CAP - 1;
-        cut = true;
-    }
-    let mut body = String::new();
-    let mut last = from - 1;
-    for (index, line) in source.lines().enumerate() {
-        let number = index as i64 + 1;
-        if number < from {
-            continue;
-        }
-        if number > stop {
-            break;
-        }
-        if body.len() + line.len() + 1 > BYTE_CAP {
-            cut = true;
-            break;
-        }
-        body.push_str(line);
-        body.push('\n');
-        last = number;
-    }
-    let next = if cut || last < end { Some(last + 1).filter(|n| *n <= end) } else { None };
+    let page = local_search::page_lines(&source, from, end, LINE_CAP, BYTE_CAP);
+    let (body, cut, next) = (page.text, page.truncated, page.next);
     let freshness = if fresh { "match" } else { "stale" };
     structured["text"] = json!(body);
     structured["freshness"] = json!(freshness);
     structured["disk_hash"] = json!(disk_hash);
     structured["truncated"] = json!(cut);
-    structured["truncation_reason"] = if cut { json!("result_limit") } else { Value::Null };
+    structured["truncation_reason"] = match (cut, page.clipped) {
+        (true, true) => json!("line_too_long"),
+        (true, false) => json!("result_limit"),
+        _ => Value::Null,
+    };
     structured["next_line"] = next.map_or(Value::Null, |n| json!(n));
     structured["continue_with"] = next.map_or(Value::Null, |n| json!({"line_offset": n - start}));
     let header = format!(
@@ -125,6 +106,30 @@ mod tests {
         let mut stale = reply("src/a.txt", "other-hash");
         assert!(complete_source(&root, &mut stale));
         assert_eq!(stale["result"]["structuredContent"]["freshness"], "stale");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cp1251_file_reads_like_the_server_reads_it() {
+        let root = temp_project("cp1251");
+        let bytes: Vec<u8> = b"//\r\n".iter().copied().chain([0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2, b'\r', b'\n', b'/', b'/', b'\r', b'\n']).collect();
+        std::fs::write(root.join("src").join("m.bsl"), &bytes).unwrap();
+        let mut answer = reply("src/m.bsl", &sha256_hex(&bytes));
+        assert!(complete_source(&root, &mut answer));
+        assert_eq!(answer["result"]["structuredContent"]["text"], "Привет\n//\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn line_longer_than_a_page_still_moves_the_cursor() {
+        let root = temp_project("long");
+        let source = format!("one\n{}\nthree\n", "x".repeat(60 * 1024));
+        std::fs::write(root.join("src").join("a.txt"), &source).unwrap();
+        let mut answer = reply("src/a.txt", &sha256_hex(source.as_bytes()));
+        assert!(complete_source(&root, &mut answer));
+        let structured = &answer["result"]["structuredContent"];
+        assert_eq!(structured["next_line"], 3);
+        assert_eq!(structured["truncation_reason"], "line_too_long");
         let _ = std::fs::remove_dir_all(&root);
     }
 

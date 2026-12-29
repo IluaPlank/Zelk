@@ -13,7 +13,7 @@
    cargo test --workspace
    ```
 
-   Тесты, которым нужна живая база PostgreSQL, сами пропускаются с пометкой «ПРОПУСК», если в корне нет `config.toml` и `.env` с доступной базой. Чтобы их прогнать, поднимите базу (`docker compose up -d`) и скопируйте `config.example.toml` в `config.toml`.
+   Тесты, которым нужна живая база PostgreSQL, работают только с отдельной тестовой базой: задайте `ZELK_TEST_ROOT` — каталог с `config.toml` и `.env` этой базы. Рабочую базу не указывайте: тесты сами накатывают схему и создают записи. Без переменной тесты базы пропускаются с пометкой «ПРОПУСК», а при заданной переменной `CI` падают.
 2. Для окна Desktop: `cd apps/desktop`, `npm ci`, `npm run build`.
 3. Одна задача на один pull request. Опишите, что изменилось и как это проверить.
 4. Новые запросы к базе кладите в `crates/*/sql/` отдельными файлами, изменения схемы — новой миграцией в `migrations/`.
@@ -45,7 +45,7 @@ Thank you for helping Zelk. Bug reports, ideas and pull requests are welcome.
 
 ### Before a pull request
 
-1. Build and run the tests: `cargo build --workspace`, `cargo test --workspace`. Tests that need a live PostgreSQL skip themselves (printing "ПРОПУСК") when the root has no `config.toml` and `.env` with a reachable database. To run them, start the database (`docker compose up -d`) and copy `config.example.toml` to `config.toml`.
+1. Build and run the tests: `cargo build --workspace`, `cargo test --workspace`. Tests that need a live PostgreSQL run only against a separate test database: set `ZELK_TEST_ROOT` to a directory with that database's `config.toml` and `.env`. Never point it at a working database: the tests apply the schema and write rows. Without the variable the database tests skip (printing "ПРОПУСК"); with `CI` set they fail.
 2. For the desktop window: `cd apps/desktop`, `npm ci`, `npm run build`.
 3. One task per pull request. Describe what changed and how to check it.
 4. New database queries go into `crates/*/sql/` as separate files; schema changes go into a new migration in `migrations/`.

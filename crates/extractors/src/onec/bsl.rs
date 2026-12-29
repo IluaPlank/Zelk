@@ -66,7 +66,11 @@ impl<'a> Extractor<'a> {
     }
 
     fn col(&self, node: Node) -> u32 {
-        let p = node.start_position();
+        self.char_col(node.start_position())
+    }
+
+    /// Tree-sitter даёт столбец в байтах; наружу идёт номер символа с единицы.
+    fn char_col(&self, p: tree_sitter::Point) -> u32 {
         let line = self.lines.get(p.row).copied().unwrap_or("");
         let byte = p.column.min(line.len());
         let cut = (0..=byte).rev().find(|&i| line.is_char_boundary(i)).unwrap_or(0);
@@ -83,7 +87,7 @@ impl<'a> Extractor<'a> {
             start_line: node.start_position().row as u32 + 1,
             start_col: self.col(node),
             end_line: end.row as u32 + 1,
-            end_col: end.column as u32 + 1,
+            end_col: self.char_col(end),
         }
     }
 
@@ -720,6 +724,16 @@ mod tests {
 Процедура Сам_ПередЗаписью(Отказ)
 КонецПроцедуры
 "#;
+
+    #[test]
+    fn start_and_end_columns_count_characters() {
+        let m = parse_bsl("Перем Переменная;\n".as_bytes()).unwrap();
+        let decl = m.artifact.decls.iter().find(|d| d.name == "Переменная").expect("переменная");
+        let line_chars = "Перем Переменная;".chars().count() as u32;
+        assert_eq!(decl.span.start_col, 7);
+        assert!(decl.span.end_col <= line_chars + 1, "end_col {} за концом строки из {line_chars} символов", decl.span.end_col);
+        assert!(decl.span.end_col > decl.span.start_col);
+    }
 
     #[test]
     fn methods_variables_and_attributes() {

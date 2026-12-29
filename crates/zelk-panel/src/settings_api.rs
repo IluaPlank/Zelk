@@ -50,6 +50,7 @@ pub async fn settings_get(State(app): State<Arc<App>>) -> Response {
             "allowed_roots": config.server.allowed_roots,
             "language": config.server.language,
             "webhook_secret_set": !config.server.gitlab_webhook_secret_hash.is_empty(),
+            "public_mcp_url": config.server.public_mcp_url,
         },
         "mcp": {
             "text_format": config.mcp.text_format,
@@ -75,6 +76,7 @@ pub struct SettingsBody {
     language: Option<String>,
     allowed_roots: Option<Vec<String>>,
     webhook_secret: Option<String>,
+    public_mcp_url: Option<String>,
     image_tag: Option<String>,
     bsl_jar: Option<String>,
     max_query_timeout_sec: Option<u64>,
@@ -118,6 +120,12 @@ pub async fn settings_put(State(_app): State<Arc<App>>, Json(body): Json<Setting
     if let Some(secret) = body.webhook_secret.filter(|text| !text.trim().is_empty()) {
         match graph_config::hash_secret(secret.trim()) {
             Ok(hash) => config.server.gitlab_webhook_secret_hash = hash,
+            Err(err) => return bad(&err),
+        }
+    }
+    if let Some(url) = body.public_mcp_url {
+        match graph_config::validate_public_url(&url) {
+            Ok(url) => config.server.public_mcp_url = url,
             Err(err) => return bad(&err),
         }
     }

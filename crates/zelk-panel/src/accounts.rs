@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use graph_db::Database;
@@ -35,20 +35,36 @@ impl Attempts {
         Self { hits: HashMap::new() }
     }
 
-    /// Пять неудач за пятнадцать минут блокируют следующую попытку.
-    pub fn blocked(&mut self, key: &str) -> bool {
+    /// Проверка пределов и учёт попытки одним шагом, до проверки пароля: параллельные
+    /// запросы не проскакивают мимо предела, пока идёт Argon2. Неудача остаётся учтённой.
+    pub fn begin(&mut self, keys: &[(&str, u32)]) -> bool {
         self.sweep();
-        self.hits.get(key).is_some_and(|(count, _)| *count >= 5)
+        if keys.iter().any(|(key, limit)| self.hits.get(*key).is_some_and(|(count, _)| count >= limit)) {
+            return false;
+        }
+        for (key, _) in keys {
+            let entry = self.hits.entry((*key).to_string()).or_insert((0, Instant::now()));
+            entry.0 += 1;
+            entry.1 = Instant::now();
+        }
+        true
     }
 
-    pub fn fail(&mut self, key: &str) {
-        let entry = self.hits.entry(key.to_string()).or_insert((0, Instant::now()));
-        entry.0 += 1;
-        entry.1 = Instant::now();
+    /// Попытка, до проверки пароля в которой дело не дошло, не считается неудачей.
+    pub fn refund(&mut self, keys: &[&str]) {
+        for key in keys {
+            if let Some(entry) = self.hits.get_mut(*key) {
+                entry.0 = entry.0.saturating_sub(1);
+            }
+        }
     }
 
-    pub fn clear(&mut self, key: &str) {
-        self.hits.remove(key);
+    /// Верный пароль снимает счёт учётной записи и возвращает попытку адресу.
+    pub fn succeed(&mut self, account: &str, peer: &str) {
+        self.hits.remove(account);
+        if let Some(entry) = self.hits.get_mut(peer) {
+            entry.0 = entry.0.saturating_sub(1);
+        }
     }
 
     fn sweep(&mut self) {
@@ -92,33 +108,50 @@ pub struct LoginBody {
     pub password: String,
 }
 
-pub async fn login(State(app): State<Arc<App>>, headers: axum::http::HeaderMap, Json(body): Json<LoginBody>) -> Response {
+/// Неудач за пятнадцать минут: на учётную запись с любых адресов и на один адрес по всем учётным записям.
+pub const ACCOUNT_ATTEMPTS: u32 = 5;
+pub const PEER_ATTEMPTS: u32 = 20;
+
+/// Ключи ограничителя. Адрес — фактический собеседник TCP: `X-Forwarded-For` присылает сам клиент.
+pub fn attempt_keys(login: &str, peer: std::net::IpAddr) -> (String, String) {
+    (format!("login:{}", login.to_lowercase()), format!("peer:{peer}"))
+}
+
+pub async fn login(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
+    Json(body): Json<LoginBody>,
+) -> Response {
     let Some(db) = app.db.clone() else {
         return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error);
     };
     let login = body.login.trim().to_string();
-    let address = headers.get("x-forwarded-for").and_then(|value| value.to_str().ok()).unwrap_or("local");
-    let key = format!("{login}|{address}");
-    if app.attempts.lock().unwrap().blocked(&key) {
+    let (account_key, peer_key) = attempt_keys(&login, peer.ip());
+    if !app.attempts.lock().unwrap().begin(&[(&account_key, ACCOUNT_ATTEMPTS), (&peer_key, PEER_ATTEMPTS)]) {
         return denied(StatusCode::TOO_MANY_REQUESTS, "слишком много попыток, подождите");
     }
-    let Ok(client) = db.writer().await else {
-        return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой");
+    let unchecked = |app: &App| {
+        app.attempts.lock().unwrap().refund(&[&account_key, &peer_key]);
+        denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой")
     };
-    let stored = graph_db::users::password_hash(&**client, &login).await.ok().flatten();
+    let Ok(client) = db.writer().await else {
+        return unchecked(&app);
+    };
+    let Ok(stored) = graph_db::users::password_hash(&**client, &login).await else {
+        return unchecked(&app);
+    };
     let dummy = app.dummy_hash.clone();
     let hash = stored.clone().unwrap_or(dummy);
     let password = body.password.clone();
     let accepted = tokio::task::spawn_blocking(move || graph_config::verify_secret(&password, &hash)).await.unwrap_or(false);
     let Some(stored_hash) = stored else {
-        app.attempts.lock().unwrap().fail(&key);
         let _ = accepted;
         return denied(StatusCode::UNAUTHORIZED, "неверный логин или пароль");
     };
     if !accepted || stored_hash.is_empty() {
-        app.attempts.lock().unwrap().fail(&key);
         return denied(StatusCode::UNAUTHORIZED, "неверный логин или пароль");
     }
+    app.attempts.lock().unwrap().succeed(&account_key, &peer_key);
     let Some(account) = graph_db::users::by_login(&**client, &login).await.ok().flatten() else {
         return denied(StatusCode::UNAUTHORIZED, "неверный логин или пароль");
     };
@@ -131,14 +164,13 @@ pub async fn login(State(app): State<Arc<App>>, headers: axum::http::HeaderMap, 
         return denied(StatusCode::SERVICE_UNAVAILABLE, "сессия не создана");
     }
     let _ = graph_db::users::touch_login(&**client, &login).await;
-    app.attempts.lock().unwrap().clear(&key);
     let mut response = Json(json!({
         "token": token,
         "login": account.login,
         "display_name": account.display_name,
         "is_admin": account.is_admin,
     })).into_response();
-    if let Ok(cookie) = format!("zelk_session={token}; HttpOnly; Path=/; Max-Age={}", SESSION_HOURS * 3600).parse() {
+    if let Ok(cookie) = crate::session_cookie(&app, &token, (SESSION_HOURS * 3600) as u32).parse() {
         response.headers_mut().insert(axum::http::header::SET_COOKIE, cookie);
     }
     response
@@ -151,7 +183,7 @@ pub async fn logout(State(app): State<Arc<App>>, headers: axum::http::HeaderMap)
         }
     }
     let mut response = Json(json!({"ok": true})).into_response();
-    if let Ok(cookie) = "zelk_session=; HttpOnly; Path=/; Max-Age=0".parse() {
+    if let Ok(cookie) = crate::session_cookie(&app, "", 0).parse() {
         response.headers_mut().insert(axum::http::header::SET_COOKIE, cookie);
     }
     response
@@ -174,25 +206,39 @@ pub async fn status(State(app): State<Arc<App>>, headers: axum::http::HeaderMap)
     })).into_response()
 }
 
-pub fn route_needs_admin(method: &axum::http::Method, path: &str) -> bool {
-    path.starts_with("/api/admin/")
-        || (method == axum::http::Method::POST && (path == "/api/projects" || path == "/api/gitlab/projects"))
-        || (method == axum::http::Method::DELETE && path.starts_with("/api/projects/") && path.matches('/').count() == 3)
+/// `route` — шаблон сработавшего маршрута (`MatchedPath`), а не строка запроса:
+/// `%2F`, `%31` и подобные записи одного адреса дают один и тот же шаблон.
+pub fn route_needs_admin(method: &axum::http::Method, route: &str) -> bool {
+    route.starts_with("/api/admin/")
+        || (method == axum::http::Method::POST && (route == "/api/projects" || route == "/api/gitlab/projects"))
+        || (method == axum::http::Method::DELETE && route == PROJECT_ROUTE)
 }
 
-/// `None` — маршрут не про проект. `Some(write)` — нужно право чтения или записи.
-pub fn project_access(method: &axum::http::Method, path: &str) -> Option<bool> {
-    let rest = path.strip_prefix("/api/projects/")?;
-    let id = rest.split('/').next()?;
-    if Uuid::parse_str(id).is_err() {
-        return None;
+const PROJECT_ROUTE: &str = "/api/projects/{ws}";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProjectAccess {
+    /// Маршрут не про проект.
+    None,
+    Project { ws: Uuid, write: bool },
+    /// Маршрут проекта, но идентификатор не разобран: запрос отклоняется.
+    Invalid,
+}
+
+/// `params` — уже декодированные параметры маршрута, те же, что получит обработчик через `Path`.
+pub fn project_access(method: &axum::http::Method, route: &str, params: &[(String, String)]) -> ProjectAccess {
+    let Some(rest) = route.strip_prefix(PROJECT_ROUTE) else {
+        return ProjectAccess::None;
+    };
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return ProjectAccess::None;
     }
-    let tail = rest.split_once('/').map(|(_, tail)| tail).unwrap_or("");
-    let write = matches!(
-        (method.as_str(), tail),
-        ("POST", "apply" | "rollback" | "tools" | "tools/fetch") | ("DELETE", _) | ("POST", _)
-    ) && tail != "token";
-    Some(write)
+    let Some(ws) = params.iter().find(|(name, _)| name == "ws").and_then(|(_, value)| Uuid::parse_str(value).ok()) else {
+        return ProjectAccess::Invalid;
+    };
+    let tail = rest.trim_start_matches('/');
+    let write = matches!(method.as_str(), "POST" | "PUT" | "DELETE") && tail != "token";
+    ProjectAccess::Project { ws, write }
 }
 
 #[derive(Deserialize)]
@@ -249,8 +295,8 @@ pub struct ActiveBody {
 
 pub async fn user_active(State(app): State<Arc<App>>, Path(login): Path<String>, Json(body): Json<ActiveBody>) -> Response {
     let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
-    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
-    match graph_db::users::set_active(&**client, &login, body.active).await {
+    let Ok(mut client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::set_active(&mut client, &login, body.active).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(err) => admin_fail(err),
     }
@@ -258,8 +304,8 @@ pub async fn user_active(State(app): State<Arc<App>>, Path(login): Path<String>,
 
 pub async fn user_delete(State(app): State<Arc<App>>, Path(login): Path<String>) -> Response {
     let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
-    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
-    match graph_db::users::delete_user(&**client, &login).await {
+    let Ok(mut client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::delete_user(&mut client, &login).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(err) => admin_fail(err),
     }

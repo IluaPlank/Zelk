@@ -21,14 +21,80 @@ pub fn decode_source(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| if b < 0x80 { b as char } else { table[(b - 0x80) as usize] }).collect()
 }
 
+/// Число строк файла по одному правилу для индексатора, экстракторов и `source`: строки
+/// декодированного текста, как их режет `str::lines`. Завершающий перевод строки новой
+/// строки не открывает, пустой файл — ноль строк.
+pub fn line_count(bytes: &[u8]) -> usize {
+    decode_source(bytes).lines().count()
+}
+
+/// Страница строк символа для инструмента `source`. Общая для сервера и моста Desktop,
+/// чтобы обе стороны резали текст одинаково.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    pub text: String,
+    pub truncated: bool,
+    /// Первая строка страницы длиннее предела: показано её начало.
+    pub clipped: bool,
+    /// Номер строки, с которой продолжать. Всегда больше `from`, либо `None`.
+    pub next: Option<i64>,
+}
+
+/// Строки `from..=end`, не больше `line_cap` строк и `byte_cap` байт. Каждая страница
+/// продвигается хотя бы на одну строку; конец файла раньше `end` продолжения не даёт.
+pub fn page_lines(text: &str, from: i64, end: i64, line_cap: i64, byte_cap: usize) -> Page {
+    let mut stop = end;
+    let mut truncated = false;
+    if stop - from + 1 > line_cap {
+        stop = from + line_cap - 1;
+        truncated = true;
+    }
+    let mut out = String::new();
+    let mut last = from - 1;
+    let mut clipped = false;
+    let mut exhausted = true;
+    for (index, line) in text.lines().enumerate() {
+        let number = index as i64 + 1;
+        if number < from {
+            continue;
+        }
+        if number > stop {
+            exhausted = false;
+            break;
+        }
+        if out.len() + line.len() + 1 > byte_cap {
+            truncated = true;
+            exhausted = false;
+            if out.is_empty() {
+                let mut cut = byte_cap.saturating_sub(1).min(line.len());
+                while !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push_str(&line[..cut]);
+                out.push('\n');
+                last = number;
+                clipped = true;
+            }
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+        last = number;
+    }
+    let next = if exhausted { None } else { Some(last + 1).filter(|n| *n <= end && (truncated || last < end)) };
+    Page { text: out, truncated, clipped, next }
+}
+
 const SYSTEM_DIRS: &[&str] = &[
     ".git", ".svn", ".hg", ".cursor", ".claude", ".vscode", ".idea", "node_modules", "__pycache__", ".venv", "venv",
     ".mypy_cache", ".pytest_cache", ".tox", "obj", "target",
 ];
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "bsl", "os", "xml", "mdo", "form", "dcs", "rights", "mxlx", "json", "py", "pyi", "go", "cs", "csproj", "sln", "rs",
-    "java",
+    // 1С и сценарии Vanessa
+    "bsl", "os", "xml", "mdo", "form", "dcs", "rights", "mxlx", "json", "feature",
+    // Python, Go, C#, Rust, Java
+    "py", "pyi", "go", "cs", "csproj", "sln", "rs", "java",
 ];
 
 const ALLOWED_NAMES: &[&str] = &[
@@ -186,24 +252,30 @@ fn rel_ok(rel: &str) -> bool {
     !(rel.starts_with('/') || rel.starts_with('\\') || rel.as_bytes().get(1) == Some(&b':') || rel.split(['/', '\\']).any(|p| p == ".."))
 }
 
-fn skipped(rel: &str, is_dir: bool, ignore: &Gitignore, gui: &Gitignore) -> bool {
+/// Путь внутри системного каталога (`.git`, `node_modules`, `target`, `bin/Debug`…).
+/// Общее правило для сканера индексатора и буквального поиска.
+pub fn system_path(rel: &str) -> bool {
     let segments: Vec<&str> = rel.split('/').collect();
-    if segments.iter().any(|s| SYSTEM_DIRS.contains(s))
-        || segments.windows(2).any(|w| w[0] == "bin" && matches!(w[1], "Debug" | "Release"))
-    {
+    segments.iter().any(|s| SYSTEM_DIRS.contains(s)) || segments.windows(2).any(|w| w[0] == "bin" && matches!(w[1], "Debug" | "Release"))
+}
+
+fn skipped(rel: &str, is_dir: bool, ignore: &Gitignore, gui: &Gitignore) -> bool {
+    if system_path(rel) {
         return true;
     }
     let path = Path::new(rel);
     if ignore.matched_path_or_any_parents(path, is_dir).is_ignore() || gui.matched_path_or_any_parents(path, is_dir).is_ignore() {
         return true;
     }
-    if !is_dir && !allowed(rel) {
+    if !is_dir && !allowed_file(rel) {
         return true;
     }
     false
 }
 
-fn allowed(rel: &str) -> bool {
+/// Белый список по имени и расширению. Индексатор и буквальный поиск берут один и тот же:
+/// что проиндексировано, то и находится поиском.
+pub fn allowed_file(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     if name == ".mcpgraphignore" {
         return false;
@@ -243,6 +315,66 @@ fn wanted(rel: &str, opts: &Opts<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_always_moves_forward_past_a_long_line() {
+        let long = "й".repeat(30_000);
+        let text = format!("{long}\nshort\n");
+        let first = page_lines(&text, 1, 2, 400, 48 * 1024);
+        assert!(first.clipped && first.truncated);
+        assert_eq!(first.next, Some(2));
+        assert!(first.text.len() <= 48 * 1024);
+        assert!(std::str::from_utf8(first.text.as_bytes()).is_ok());
+        let second = page_lines(&text, 2, 2, 400, 48 * 1024);
+        assert_eq!(second.text, "short\n");
+        assert_eq!(second.next, None);
+    }
+
+    #[test]
+    fn page_cursor_is_monotonic_and_stops_at_the_end_of_a_short_file() {
+        let text: String = (1..=1000).map(|n| format!("line {n}\n")).collect();
+        let mut from = 1;
+        let mut pages = 0;
+        while let Some(next) = page_lines(&text, from, 1000, 400, 48 * 1024).next {
+            assert!(next > from);
+            from = next;
+            pages += 1;
+        }
+        assert_eq!(pages, 2);
+        let stale = page_lines("a\nb\n", 1, 10, 400, 48 * 1024);
+        assert_eq!(stale.text, "a\nb\n");
+        assert_eq!(stale.next, None, "файл короче символа: продолжения нет");
+    }
+
+    #[test]
+    fn line_count_follows_the_decoded_text() {
+        assert_eq!(line_count(b""), 0);
+        assert_eq!(line_count(b"a"), 1);
+        assert_eq!(line_count(b"a\n"), 1, "завершающий LF не открывает строку");
+        assert_eq!(line_count(b"a\r\nb\r\n"), 2);
+        assert_eq!(line_count(b"a\nb"), 2);
+        assert_eq!(line_count(b"\n"), 1);
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend("а\r\nб\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(line_count(&utf16), 2, "UTF-16: переводы строк в двухбайтовых единицах");
+    }
+
+    #[test]
+    fn cp1251_and_utf16_decode_to_the_same_lines() {
+        let utf8 = "Процедура А()\r\nКонецПроцедуры\r\n";
+        let cp1251: Vec<u8> = utf8
+            .chars()
+            .map(|c| if (c as u32) < 0x80 { c as u8 } else { 0x80 + CP1251.chars().position(|x| x == c).unwrap() as u8 })
+            .collect();
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(utf8.encode_utf16().flat_map(u16::to_le_bytes));
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(utf8.as_bytes());
+        for bytes in [cp1251, utf16, bom] {
+            let text = decode_source(&bytes);
+            assert_eq!(text.lines().collect::<Vec<_>>(), ["Процедура А()", "КонецПроцедуры"]);
+        }
+    }
 
     fn temp(name: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!("local-search-{name}-{}-{:?}", std::process::id(), std::thread::current().id()));
@@ -322,6 +454,17 @@ mod tests {
         let done = page(&root, 1, &third.hits[0].path, third.hits[0].line);
         assert!(done.hits.is_empty() && done.stop.is_none() && done.anchor_found);
         assert!(!page(&root, 1, "src/нет.bsl", 1).anchor_found);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vanessa_scenarios_are_found_like_they_are_indexed() {
+        let root = temp("feature");
+        std::fs::write(root.join("src/test.feature"), "Функционал: Оплата\nСценарий: уникальная-фраза-ванессы\n").unwrap();
+        assert!(allowed_file("src/test.feature"));
+        let hits = search(&root, &opts("уникальная-фраза-ванессы", "", "", false)).unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(hits.hits[0].path, "src/test.feature");
         let _ = std::fs::remove_dir_all(&root);
     }
 
