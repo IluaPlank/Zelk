@@ -426,9 +426,21 @@ keep_last_versions = {keep_last}
     )
 }
 
+/// Установка поверх базы, где администратор уже есть: введённый пароль не применён.
+pub fn admin_kept_note(login: &str) -> String {
+    format!(
+        "В базе уже есть администратор, его пароль прежний: введённый при установке пароль не применён. \
+         Сменить пароль: Zelk-service reset-admin-password --login {}",
+        login.trim()
+    )
+}
+
 /// Памятка с паролями. Это открытый текст, человек сам выбирает, куда её положить.
-pub fn password_card(form: &Form) -> String {
-    let entry = if form.admin_account_password.trim().is_empty() {
+/// `admin_kept` — администратор уже был в базе, и введённый пароль в памятку не попадает.
+pub fn password_card(form: &Form, admin_kept: bool) -> String {
+    let entry = if admin_kept {
+        format!("{} — {}", form.admin_login.trim(), admin_kept_note(&form.admin_login))
+    } else if form.admin_account_password.trim().is_empty() {
         "пароль администратора здесь не показан".to_string()
     } else {
         format!("{} / {}", form.admin_login.trim(), form.admin_account_password)
@@ -745,11 +757,21 @@ mod tests {
         let mut form = Form::default();
         form.admin_account_password = "admin-pass".into();
         form.writer_user = "writer_custom".into();
-        let text = password_card(&form);
+        let text = password_card(&form, false);
         assert!(text.contains("открытый текст"));
         assert!(text.contains("Вход администратора: admin / admin-pass"));
         assert!(text.contains("writer_custom"));
         assert!(text.contains("admin-pass"));
+    }
+
+    #[test]
+    fn password_card_does_not_promise_a_password_the_database_kept() {
+        let mut form = Form::default();
+        form.admin_account_password = "new-secret".into();
+        let text = password_card(&form, true);
+        assert!(!text.contains("new-secret"));
+        assert!(text.contains("пароль прежний"));
+        assert!(text.contains("reset-admin-password --login admin"));
     }
 
     #[test]

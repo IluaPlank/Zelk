@@ -101,7 +101,8 @@ fn filled(value: String, fallback: String) -> String {
 }
 
 /// Ответы мастера Windows. Файлы программы уже лежат в папке, сюда пишутся только настройки.
-pub fn apply_answers(path: &Path) -> Result<(), String> {
+/// `Some` — предупреждение, которое надо показать человеку: установка прошла.
+pub fn apply_answers(path: &Path) -> Result<Option<String>, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let text = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8(bytes[3..].to_vec()).map_err(|e| e.to_string())?
@@ -147,7 +148,7 @@ pub fn apply_answers(path: &Path) -> Result<(), String> {
     let resolved = form.resolve(lang)?;
     form.admin_user = resolved.admin_user.clone();
     if resolved.kit == Kit::Client {
-        return write_client(lang, &resolved);
+        return write_client(lang, &resolved).map(|_| None);
     }
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async {
@@ -165,18 +166,24 @@ pub fn apply_answers(path: &Path) -> Result<(), String> {
     };
     std::fs::create_dir_all(&memo).map_err(|e| e.to_string())?;
     let card = Path::new(&memo).join("Zelk-пароли.txt");
-    std::fs::write(&card, model::password_card(&form)).map_err(|e| e.to_string())?;
+    std::fs::write(&card, model::password_card(&form, false)).map_err(|e| e.to_string())?;
     crate::reinstall::restrict_owner(&card);
-    if !form.admin_account_password.trim().is_empty() {
-        rt.block_on(async {
-            start_all(lang, Path::new(&form.install_dir)).await?;
-            create_admin(Path::new(&form.install_dir), &form.admin_login, "Администратор", &form.admin_account_password).await
-        })?;
+    if form.admin_account_password.trim().is_empty() {
+        return Ok(None);
     }
-    Ok(())
+    let created = rt.block_on(async {
+        start_all(lang, Path::new(&form.install_dir)).await?;
+        create_admin(Path::new(&form.install_dir), &form.admin_login, "Администратор", &form.admin_account_password).await
+    })?;
+    if created {
+        return Ok(None);
+    }
+    std::fs::write(&card, model::password_card(&form, true)).map_err(|e| e.to_string())?;
+    Ok(Some(model::admin_kept_note(&form.admin_login)))
 }
 
-pub async fn create_admin(dir: &Path, login: &str, display_name: &str, password: &str) -> Result<(), String> {
+/// `false` — администратор в базе уже был, его пароль не тронут.
+pub async fn create_admin(dir: &Path, login: &str, display_name: &str, password: &str) -> Result<bool, String> {
     let hash = graph_config::hash_secret(password)?;
     let config = load_config(dir)?;
     let endpoint = config.database.active();
@@ -184,11 +191,12 @@ pub async fn create_admin(dir: &Path, login: &str, display_name: &str, password:
         .await
         .map_err(|err| err.to_string())?;
     if graph_db::users::admin_count(&client).await.map_err(|err| err.to_string())? > 0 {
-        return Ok(());
+        return Ok(false);
     }
     graph_db::users::create_first_admin(&mut client, login.trim(), display_name, &hash)
         .await
-        .map_err(|err| err.public_text().unwrap_or("администратор не создан").to_string())
+        .map_err(|err| err.public_text().unwrap_or("администратор не создан").to_string())?;
+    Ok(true)
 }
 
 pub async fn reset_admin_password(dir: &Path, login: &str, password: &str) -> Result<(), String> {

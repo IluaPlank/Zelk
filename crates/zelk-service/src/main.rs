@@ -53,8 +53,11 @@ async fn run(command: &str, args: &[String]) -> Result<(), String> {
         "create-admin" => {
             let login = flag(args, "--login").unwrap_or_else(|| "admin".into());
             let password = flag(args, "--password").unwrap_or_else(|| prompt("Пароль администратора: "));
-            setup::ops::create_admin(&dir, &login, "Администратор", &password).await?;
-            println!("администратор {login} готов");
+            if setup::ops::create_admin(&dir, &login, "Администратор", &password).await? {
+                println!("администратор {login} готов");
+            } else {
+                println!("{}", setup::model::admin_kept_note(&login));
+            }
         }
         "reset-admin-password" => {
             let login = flag(args, "--login").unwrap_or_else(|| "admin".into());

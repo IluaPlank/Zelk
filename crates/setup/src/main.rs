@@ -18,17 +18,24 @@ fn main() {
         return;
     };
     let answer_path = Path::new(path);
-    if let Err(message) = setup::ops::apply_answers(answer_path) {
-        tell(&message);
-        std::process::exit(1);
+    match setup::ops::apply_answers(answer_path) {
+        Ok(None) => {}
+        Ok(Some(note)) => tell(&note, MB_ICONWARNING),
+        Err(message) => {
+            tell(&message, MB_ICONERROR);
+            std::process::exit(1);
+        }
     }
 }
 
-fn tell(message: &str) {
+const MB_ICONERROR: u32 = 0x0000_0010;
+const MB_ICONWARNING: u32 = 0x0000_0030;
+
+fn tell(message: &str, icon: u32) {
     let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
     let title: Vec<u16> = "Установка Zelk".encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
-        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x0000_0010);
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), icon);
     }
 }
 
