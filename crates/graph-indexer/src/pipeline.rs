@@ -491,7 +491,7 @@ async fn run(
     let ignore_fp = ignore_fingerprint(&root, &scan_opts.config_patterns);
     let scanned = {
         let root = root.clone();
-        tokio::task::spawn_blocking(move || scan::scan_from_directory(&root, &scan_opts)).await??
+        tokio::task::spawn_blocking(move || scan::scan(&root, &scan_opts)).await??
     };
     if scanned.files.is_empty() {
         return Err(anyhow!("после фильтрации в {} не осталось файлов для индексации", root.display()));
