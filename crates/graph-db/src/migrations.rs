@@ -92,6 +92,10 @@ const EMBEDDED: &[(&str, &str)] = &[
         "0022_vanessa_scenario",
         include_str!("../../../migrations/0022_vanessa_scenario.sql"),
     ),
+    (
+        "0023_restore_definer_functions",
+        include_str!("../../../migrations/0023_restore_definer_functions.sql"),
+    ),
 ];
 
 pub fn embedded() -> &'static [(&'static str, &'static str)] {
@@ -125,6 +129,24 @@ pub async fn record(client: &impl GenericClient, version: &str) -> Result<(), Er
         )
         .await?;
     Ok(())
+}
+
+/// Сеансовая блокировка: два одновременных старта не применяют схему и миграции наперегонки.
+pub async fn lock(client: &impl GenericClient) -> Result<(), Error> {
+    client.batch_execute(include_str!("../sql/migrations/lock.sql")).await?;
+    Ok(())
+}
+
+pub async fn unlock(client: &impl GenericClient) -> Result<(), Error> {
+    client.batch_execute(include_str!("../sql/migrations/unlock.sql")).await?;
+    Ok(())
+}
+
+/// `schema.sql` — только для базы без отметки `0001_baseline`. На размеченной базе повторный
+/// прогон вернул бы тела функций, которые позднее заменили миграции.
+pub async fn baseline_needed(client: &impl GenericClient) -> Result<bool, Error> {
+    ensure_table(client).await?;
+    Ok(!applied(client, BASELINE).await?)
 }
 
 /// Отмечает базовую схему и применяет новые файлы из `migrations`.

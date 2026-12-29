@@ -57,6 +57,18 @@ async fn migration_applies_once_and_name_lookup_uses_the_index() {
         again.is_empty(),
         "повторный старт не применяет миграции: {again:?}"
     );
+    bootstrap(&config, &schema, &admin).await.expect("повторный старт");
+    for (function, newer) in [
+        ("mcp_resolve_token(text)", "zelk_grant_allows"),
+        ("mcp_symbol_descendants(bigint[])", "mcp_visible_versions"),
+    ] {
+        let body: String = client
+            .query_one("SELECT pg_get_functiondef($1::regprocedure)", &[&function])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(body.contains(newer), "после повторного старта {function} вернулась к телу из schema.sql");
+    }
 
     let explain = client
         .query(

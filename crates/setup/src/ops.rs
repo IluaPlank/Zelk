@@ -721,8 +721,7 @@ fn write_compose(dir: &Path, config: &Config, admin_user: &str) -> Result<(), St
 /// Проекты и версии графа: сверка до и после переноса базы.
 async fn count_projects(container: &str, user: &str, db: &str) -> Result<String, String> {
     let output = docker_checked(&[
-        "exec", container, "psql", "-U", user, "-d", db, "-v", "ON_ERROR_STOP=1", "-Atc",
-        "SELECT (SELECT count(*) FROM workspaces) || ' проектов, ' || (SELECT count(*) FROM graph_versions) || ' версий'",
+        "exec", container, "psql", "-U", user, "-d", db, "-v", "ON_ERROR_STOP=1", "-Atc", graph_db::PROJECT_COUNT_SQL.trim(),
     ])
     .await?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())

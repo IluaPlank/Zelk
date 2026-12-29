@@ -251,7 +251,8 @@ impl Database {
     }
 }
 
-/// Проверяет версию сервера, накатывает `schema.sql` и задаёт пароли ролей из конфигурации.
+/// Проверяет версию сервера, накатывает `schema.sql` на новую базу, применяет миграции
+/// и задаёт пароли ролей из конфигурации.
 pub async fn bootstrap(
     config: &Config,
     schema_sql: &str,
@@ -269,16 +270,21 @@ pub async fn bootstrap(
     .await?;
     let version = read_server_version_num(&client).await?;
     ensure_min_version(version)?;
-    client.batch_execute(schema_sql).await?;
-    match project_root() {
-        Ok(root) => {
-            migrations::apply_pending(&client, &root).await?;
+    migrations::lock(&client).await?;
+    let migrated = async {
+        if migrations::baseline_needed(&client).await? {
+            client.batch_execute(schema_sql).await?;
         }
-        // Встроенные миграции обязательны, даже если рядом нет каталога проекта.
-        Err(_) => {
-            migrations::apply_embedded(&client).await?;
+        match project_root() {
+            Ok(root) => migrations::apply_pending(&client, &root).await,
+            // Встроенные миграции обязательны, даже если рядом нет каталога проекта.
+            Err(_) => migrations::apply_embedded(&client).await,
         }
     }
+    .await;
+    let unlocked = migrations::unlock(&client).await;
+    migrated?;
+    unlocked?;
     apply_role_passwords(&client, endpoint).await?;
     Database::connect(endpoint).await
 }
@@ -289,6 +295,9 @@ pub async fn ensure_roles(client: &impl GenericClient) -> Result<(), Error> {
     client.batch_execute(include_str!("../sql/db/ensure_roles.sql")).await?;
     Ok(())
 }
+
+/// Число проектов и версий одной строкой для `psql -Atc`: сверка базы до и после переноса.
+pub const PROJECT_COUNT_SQL: &str = include_str!("../sql/db/project_count.sql");
 
 /// Применяет недостающие встроенные миграции к уже развёрнутой базе. Возвращает применённые версии.
 pub async fn apply_migrations(config: &Config, admin: &AdminCredentials) -> Result<Vec<String>, Error> {
@@ -302,7 +311,12 @@ pub async fn apply_migrations(config: &Config, admin: &AdminCredentials) -> Resu
         ssl_root(endpoint),
     )
     .await?;
-    migrations::apply_embedded(&client).await
+    migrations::lock(&client).await?;
+    let applied = migrations::apply_embedded(&client).await;
+    let unlocked = migrations::unlock(&client).await;
+    let applied = applied?;
+    unlocked?;
+    Ok(applied)
 }
 
 pub async fn connect(
