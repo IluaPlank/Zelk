@@ -4791,6 +4791,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "toml",
  "webpki-roots",
 ]
 

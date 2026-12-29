@@ -14,6 +14,11 @@ description = "Записать токен проекта в его папку"
 commands.allow = ["write_project_token"]
 
 [[permission]]
+identifier = "allow-local-root"
+description = "Прочитать и запомнить папку проекта на этом компьютере"
+commands.allow = ["local_root_get", "local_root_set"]
+
+[[permission]]
 identifier = "allow-installed-server"
 description = "Прочитать адрес панели из установки клиента"
 commands.allow = ["installed_server"]

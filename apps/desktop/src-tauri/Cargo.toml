@@ -24,6 +24,9 @@ webpki-roots = "1"
 sha2 = "0.11"
 keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
 
+[dev-dependencies]
+toml = "1"
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

@@ -195,6 +195,12 @@
           "markdownDescription": "Прочитать адрес панели из установки клиента"
         },
         {
+          "description": "Прочитать и запомнить папку проекта на этом компьютере",
+          "type": "string",
+          "const": "allow-local-root",
+          "markdownDescription": "Прочитать и запомнить папку проекта на этом компьютере"
+        },
+        {
           "description": "Прочитать и сохранить сессию входа в хранилище учётных данных системы",
           "type": "string",
           "const": "allow-panel-token",
