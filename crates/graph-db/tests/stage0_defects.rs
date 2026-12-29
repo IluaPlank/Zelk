@@ -1,39 +1,19 @@
 //! Гонка резервирования задания и очистка заданий чужого host_id.
-//! Без config.toml и PostgreSQL тест сообщает о пропуске и не падает:
-//! полный прогон с базой выполняет phase_a и этот файл, когда контейнер поднят.
+//! Только на тестовой базе из `ZELK_TEST_ROOT`, см. `graph_db::test_root`.
 
 use graph_config::Config;
 use graph_db::ingest::{
     fail_stale_jobs, release_workspace_reserve, start_job_on_host, try_reserve_workspace,
 };
-use graph_db::{admin_credentials, bootstrap, connect, project_root};
+use graph_db::{BASELINE_SQL, admin_credentials, bootstrap, connect, test_root};
 use uuid::Uuid;
 
 #[tokio::test]
 async fn one_reserve_and_foreign_host_job_is_failed() {
-    let root = match project_root() {
-        Ok(root) => root,
-        Err(_) => {
-            eprintln!("ПРОПУСК: нет config.toml рядом со schema.sql");
-            return;
-        }
-    };
+    let Some(root) = test_root() else { return };
     let config = Config::load(root.join("config.toml")).expect("config.toml");
-    let schema = std::fs::read_to_string(root.join("schema.sql")).expect("schema.sql");
-    let admin = match admin_credentials(&root) {
-        Ok(admin) => admin,
-        Err(_) => {
-            eprintln!("ПРОПУСК: нет POSTGRES_PASSWORD");
-            return;
-        }
-    };
-    let db = match bootstrap(&config, &schema, &admin).await {
-        Ok(db) => db,
-        Err(err) => {
-            eprintln!("ПРОПУСК: БД недоступна ({err})");
-            return;
-        }
-    };
+    let admin = admin_credentials(&root).expect("POSTGRES_PASSWORD тестовой базы");
+    let db = bootstrap(&config, BASELINE_SQL, &admin).await.expect("тестовая база");
     let _ = db;
     let endpoint = config.database.active();
     let admin_a = connect(

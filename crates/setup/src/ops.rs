@@ -180,13 +180,13 @@ pub async fn create_admin(dir: &Path, login: &str, display_name: &str, password:
     let hash = graph_config::hash_secret(password)?;
     let config = load_config(dir)?;
     let endpoint = config.database.active();
-    let client = graph_db::connect(&endpoint.host, endpoint.port, &endpoint.db_name, &endpoint.indexer_user, &endpoint.indexer_password)
+    let mut client = graph_db::connect(&endpoint.host, endpoint.port, &endpoint.db_name, &endpoint.indexer_user, &endpoint.indexer_password)
         .await
         .map_err(|err| err.to_string())?;
     if graph_db::users::admin_count(&client).await.map_err(|err| err.to_string())? > 0 {
         return Ok(());
     }
-    graph_db::users::create_first_admin(&client, login.trim(), display_name, &hash)
+    graph_db::users::create_first_admin(&mut client, login.trim(), display_name, &hash)
         .await
         .map_err(|err| err.public_text().unwrap_or("администратор не создан").to_string())
 }

@@ -1,4 +1,4 @@
-//! Живой вызов status и поиска. Без базы тест пропускается.
+//! Живой вызов status и поиска. Только на тестовой базе из `ZELK_TEST_ROOT`, см. `graph_db::test_root`.
 
 use graph_db::Database;
 use http_body_util::BodyExt;
@@ -11,12 +11,15 @@ use tower::ServiceExt;
 
 #[tokio::test]
 async fn status_and_search_match_output_schema() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.toml");
-    let Ok(config) = graph_config::Config::load(&path) else { return };
-    let Ok(db) = Database::connect(config.database.active()).await else { return };
+    let Some(root) = graph_db::test_root() else { return };
+    let config = graph_config::Config::load(root.join("config.toml")).expect("config.toml");
+    let db = Database::connect(config.database.active()).await.expect("тестовая база");
     let client = db.writer().await.expect("writer");
-    let Ok(workspaces) = graph_db::ingest::list_workspaces(&**client).await else { return };
-    let Some(ws) = workspaces.into_iter().find(|w| w.current_version_id.is_some()) else { return };
+    let workspaces = graph_db::ingest::list_workspaces(&**client).await.expect("список проектов");
+    let Some(ws) = workspaces.into_iter().find(|w| w.current_version_id.is_some()) else {
+        eprintln!("ПРОПУСК: в тестовой базе нет собранного проекта");
+        return;
+    };
     let token = format!(
         "cg_test_{}",
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()

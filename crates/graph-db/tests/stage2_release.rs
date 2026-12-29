@@ -1,35 +1,19 @@
 //! Проверки релиза к PostgreSQL: доступ, webhook, слой, журнал, хранение, окно базы.
-//! Без config.toml и базы тест пропускается.
+//! Только на тестовой базе из `ZELK_TEST_ROOT`, см. `graph_db::test_root`.
 
 use graph_config::Config;
 use graph_db::ingest::{apply_retention, release_workspace_reserve, try_reserve_workspace};
 use graph_db::release;
-use graph_db::{admin_credentials, bootstrap, connect, project_root, rollback_to_version};
+use graph_db::{BASELINE_SQL, admin_credentials, bootstrap, connect, rollback_to_version, test_root};
 use std::time::Instant;
 use uuid::Uuid;
 
 #[tokio::test]
 async fn release_checks_hit_postgres() {
-    let root = match project_root() {
-        Ok(root) => root,
-        Err(_) => {
-            eprintln!("ПРОПУСК: нет config.toml");
-            return;
-        }
-    };
+    let Some(root) = test_root() else { return };
     let config = Config::load(root.join("config.toml")).expect("config.toml");
-    let schema = std::fs::read_to_string(root.join("schema.sql")).expect("schema.sql");
-    let admin = match admin_credentials(&root) {
-        Ok(admin) => admin,
-        Err(_) => {
-            eprintln!("ПРОПУСК: нет POSTGRES_PASSWORD");
-            return;
-        }
-    };
-    if bootstrap(&config, &schema, &admin).await.is_err() {
-        eprintln!("ПРОПУСК: БД недоступна");
-        return;
-    }
+    let admin = admin_credentials(&root).expect("POSTGRES_PASSWORD тестовой базы");
+    bootstrap(&config, BASELINE_SQL, &admin).await.expect("тестовая база");
     let endpoint = config.database.active();
     let client = connect(
         &endpoint.host,

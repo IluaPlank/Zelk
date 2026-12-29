@@ -119,6 +119,29 @@ pub fn project_root() -> Result<PathBuf, Error> {
     Err(Error::ProjectRoot)
 }
 
+/// Базовая схема из репозитория, для тестов на отдельной базе.
+pub const BASELINE_SQL: &str = include_str!("../../../schema.sql");
+
+/// Каталог тестовой базы для интеграционных тестов: только явно заданный `ZELK_TEST_ROOT`
+/// с `config.toml` и `.env`. Рабочий `config.toml` рядом с исходниками тесты не берут:
+/// они сами вызывают `bootstrap`. Без переменной тест пропускается с пометкой, а в CI
+/// (задан `CI`) падает: зелёный прогон без базы не выдаётся за проверку базы.
+/// Когда база задана, её недоступность — провал теста, а не пропуск.
+pub fn test_root() -> Option<PathBuf> {
+    match std::env::var_os("ZELK_TEST_ROOT") {
+        Some(dir) => {
+            let dir = PathBuf::from(dir);
+            assert!(dir.join("config.toml").is_file(), "ZELK_TEST_ROOT={}: нет config.toml тестовой базы", dir.display());
+            Some(dir)
+        }
+        None if std::env::var_os("CI").is_some() => panic!("в CI тестам базы нужен ZELK_TEST_ROOT с config.toml и .env тестовой базы"),
+        None => {
+            eprintln!("ПРОПУСК: ZELK_TEST_ROOT не задан, тест базы не выполнялся");
+            None
+        }
+    }
+}
+
 pub fn admin_credentials(root: &Path) -> Result<AdminCredentials, Error> {
     let dotenv = std::fs::read_to_string(root.join(".env")).unwrap_or_default();
     let user = std::env::var("POSTGRES_USER")

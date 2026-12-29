@@ -280,8 +280,8 @@ pub struct ActiveBody {
 
 pub async fn user_active(State(app): State<Arc<App>>, Path(login): Path<String>, Json(body): Json<ActiveBody>) -> Response {
     let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
-    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
-    match graph_db::users::set_active(&**client, &login, body.active).await {
+    let Ok(mut client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::set_active(&mut client, &login, body.active).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(err) => admin_fail(err),
     }
@@ -289,8 +289,8 @@ pub async fn user_active(State(app): State<Arc<App>>, Path(login): Path<String>,
 
 pub async fn user_delete(State(app): State<Arc<App>>, Path(login): Path<String>) -> Response {
     let Some(db) = app.db.clone() else { return denied(StatusCode::SERVICE_UNAVAILABLE, &app.db_error) };
-    let Ok(client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
-    match graph_db::users::delete_user(&**client, &login).await {
+    let Ok(mut client) = db.writer().await else { return denied(StatusCode::SERVICE_UNAVAILABLE, "нет соединения с базой") };
+    match graph_db::users::delete_user(&mut client, &login).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(err) => admin_fail(err),
     }

@@ -3,27 +3,24 @@ use std::time::Instant;
 use futures::SinkExt;
 use graph_config::Config;
 use graph_db::{
-    AdminCredentials, Database, PublishReport, admin_credentials, archive_version, bootstrap,
-    connect, fail_version, project_root, publish_version, query_i64, rollback_to_version,
+    AdminCredentials, BASELINE_SQL, Database, PublishReport, admin_credentials, archive_version,
+    bootstrap, connect, fail_version, publish_version, query_i64, rollback_to_version, test_root,
 };
 use tokio_postgres::Client;
 use uuid::Uuid;
 
+/// Только на тестовой базе из `ZELK_TEST_ROOT`, см. `graph_db::test_root`.
 async fn live() -> Option<(std::path::PathBuf, Config, AdminCredentials, Database)> {
-    let root = project_root().ok()?;
-    let config = Config::load(root.join("config.toml")).ok()?;
-    let schema = std::fs::read_to_string(root.join("schema.sql")).ok()?;
-    let admin = admin_credentials(&root).ok()?;
-    let db = bootstrap(&config, &schema, &admin).await.ok()?;
+    let root = test_root()?;
+    let config = Config::load(root.join("config.toml")).expect("config.toml");
+    let admin = admin_credentials(&root).expect("POSTGRES_PASSWORD тестовой базы");
+    let db = bootstrap(&config, BASELINE_SQL, &admin).await.expect("тестовая база");
     Some((root, config, admin, db))
 }
 
 #[tokio::test]
 async fn phase_a_schema_invariants() {
-    let Some((root, config, admin, db)) = live().await else {
-        eprintln!("ПРОПУСК: база недоступна");
-        return;
-    };
+    let Some((root, config, admin, db)) = live().await else { return };
     let version = db.server_version_num().await.unwrap();
     assert!(
         version >= graph_db::MIN_SERVER_VERSION_NUM,
