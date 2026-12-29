@@ -128,4 +128,25 @@ mod tests {
         assert_eq!(panel_origin("http://user@evil"), None);
         assert_eq!(panel_origin("http://"), None);
     }
+
+    /// Команда без разрешения в ACL собирается, но окно получает «not allowed by ACL».
+    #[test]
+    fn every_command_is_allowed_for_the_window() {
+        let source = include_str!("main.rs");
+        let start = source.find("generate_handler![").unwrap() + "generate_handler![".len();
+        let commands: Vec<&str> = source[start..source[start..].find(']').unwrap() + start].split(',').map(str::trim).collect();
+        let permissions: toml::Value = toml::from_str(include_str!("../permissions/zelk.toml")).unwrap();
+        let capability: serde_json::Value = serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let granted: Vec<&str> = capability["permissions"].as_array().unwrap().iter().filter_map(|item| item.as_str()).collect();
+        for command in commands {
+            let permission = permissions["permission"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["commands"]["allow"].as_array().unwrap().iter().any(|name| name.as_str() == Some(command)))
+                .unwrap_or_else(|| panic!("{command} нет в permissions/zelk.toml"));
+            let identifier = permission["identifier"].as_str().unwrap();
+            assert!(granted.contains(&identifier), "{identifier} не подключено в capabilities/default.json");
+        }
+    }
 }

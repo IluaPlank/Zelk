@@ -8,6 +8,7 @@
     "allow-ide-status",
     "allow-ide-set",
     "allow-write-project-token",
+    "allow-local-root",
     "allow-installed-server",
     "allow-panel-token"
   ]
