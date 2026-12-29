@@ -11,23 +11,6 @@ use std::time::UNIX_EPOCH;
 
 pub const IGNORE_FILE: &str = ".mcpgraphignore";
 
-const SYSTEM_DIRS: &[&str] = &[
-    ".git", ".svn", ".hg", ".cursor", ".claude", ".vscode", ".idea", "node_modules", "__pycache__", ".venv", "venv",
-    ".mypy_cache", ".pytest_cache", ".tox", "obj", "target",
-];
-
-const ALLOWED_EXTENSIONS: &[&str] = &[
-    // 1С
-    "bsl", "os", "xml", "mdo", "form", "dcs", "rights", "mxlx", "json",
-    // Python, Go, C#, Rust, Java
-    "py", "pyi", "go", "cs", "csproj", "sln", "rs", "java", "feature",
-];
-
-const ALLOWED_NAMES: &[&str] = &[
-    "pyproject.toml", "go.mod", "go.sum", "Directory.Build.props", "Cargo.toml", "Cargo.lock", "pom.xml",
-    "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
-];
-
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {
     /// Текст `.mcpgraphignore` вместо файла на диске (предпросмотр несохранённых правил в GUI).
@@ -106,10 +89,7 @@ impl Filters {
 
     /// Причина исключения пути (относительного, через `/`) или `None`.
     pub fn check(&self, rel: &str, is_dir: bool) -> Option<SkipReason> {
-        let segments: Vec<&str> = rel.split('/').collect();
-        if segments.iter().any(|s| SYSTEM_DIRS.contains(s))
-            || segments.windows(2).any(|w| w[0] == "bin" && matches!(w[1], "Debug" | "Release"))
-        {
+        if local_search::system_path(rel) {
             return Some(SkipReason::SystemDir);
         }
         let path = Path::new(rel);
@@ -126,22 +106,8 @@ impl Filters {
     }
 }
 
-/// Уровень 1: белый список по имени и расширению.
-pub fn allowed_file(rel: &str) -> bool {
-    let name = rel.rsplit('/').next().unwrap_or(rel);
-    if name == IGNORE_FILE {
-        return false;
-    }
-    if ALLOWED_NAMES.contains(&name) || (name.starts_with("requirements") && name.ends_with(".txt")) {
-        return true;
-    }
-    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
-    if ext == "bin" {
-        // Двоичные макеты регистрируются только как узлы макетов/форм.
-        return rel.split('/').any(|s| s == "Templates" || s == "Forms");
-    }
-    ALLOWED_EXTENSIONS.contains(&ext.as_str())
-}
+/// Уровень 1: белый список по имени и расширению, общий с буквальным поиском.
+pub use local_search::allowed_file;
 
 pub fn relative(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;

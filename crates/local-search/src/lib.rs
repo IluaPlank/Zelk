@@ -91,8 +91,10 @@ const SYSTEM_DIRS: &[&str] = &[
 ];
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "bsl", "os", "xml", "mdo", "form", "dcs", "rights", "mxlx", "json", "py", "pyi", "go", "cs", "csproj", "sln", "rs",
-    "java",
+    // 1С и сценарии Vanessa
+    "bsl", "os", "xml", "mdo", "form", "dcs", "rights", "mxlx", "json", "feature",
+    // Python, Go, C#, Rust, Java
+    "py", "pyi", "go", "cs", "csproj", "sln", "rs", "java",
 ];
 
 const ALLOWED_NAMES: &[&str] = &[
@@ -250,24 +252,30 @@ fn rel_ok(rel: &str) -> bool {
     !(rel.starts_with('/') || rel.starts_with('\\') || rel.as_bytes().get(1) == Some(&b':') || rel.split(['/', '\\']).any(|p| p == ".."))
 }
 
-fn skipped(rel: &str, is_dir: bool, ignore: &Gitignore, gui: &Gitignore) -> bool {
+/// Путь внутри системного каталога (`.git`, `node_modules`, `target`, `bin/Debug`…).
+/// Общее правило для сканера индексатора и буквального поиска.
+pub fn system_path(rel: &str) -> bool {
     let segments: Vec<&str> = rel.split('/').collect();
-    if segments.iter().any(|s| SYSTEM_DIRS.contains(s))
-        || segments.windows(2).any(|w| w[0] == "bin" && matches!(w[1], "Debug" | "Release"))
-    {
+    segments.iter().any(|s| SYSTEM_DIRS.contains(s)) || segments.windows(2).any(|w| w[0] == "bin" && matches!(w[1], "Debug" | "Release"))
+}
+
+fn skipped(rel: &str, is_dir: bool, ignore: &Gitignore, gui: &Gitignore) -> bool {
+    if system_path(rel) {
         return true;
     }
     let path = Path::new(rel);
     if ignore.matched_path_or_any_parents(path, is_dir).is_ignore() || gui.matched_path_or_any_parents(path, is_dir).is_ignore() {
         return true;
     }
-    if !is_dir && !allowed(rel) {
+    if !is_dir && !allowed_file(rel) {
         return true;
     }
     false
 }
 
-fn allowed(rel: &str) -> bool {
+/// Белый список по имени и расширению. Индексатор и буквальный поиск берут один и тот же:
+/// что проиндексировано, то и находится поиском.
+pub fn allowed_file(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     if name == ".mcpgraphignore" {
         return false;
@@ -446,6 +454,17 @@ mod tests {
         let done = page(&root, 1, &third.hits[0].path, third.hits[0].line);
         assert!(done.hits.is_empty() && done.stop.is_none() && done.anchor_found);
         assert!(!page(&root, 1, "src/нет.bsl", 1).anchor_found);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vanessa_scenarios_are_found_like_they_are_indexed() {
+        let root = temp("feature");
+        std::fs::write(root.join("src/test.feature"), "Функционал: Оплата\nСценарий: уникальная-фраза-ванессы\n").unwrap();
+        assert!(allowed_file("src/test.feature"));
+        let hits = search(&root, &opts("уникальная-фраза-ванессы", "", "", false)).unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(hits.hits[0].path, "src/test.feature");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -2044,6 +2044,7 @@ dependencies = [
  "hbk-platform",
  "i18n",
  "ignore",
+ "local-search",
  "mcp-server",
  "rayon",
  "semantic-scip",
